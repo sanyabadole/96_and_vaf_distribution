@@ -343,6 +343,12 @@ def process_vcf(vcf, reference_override, args):
                 ref_path = reference_override or rec[1]
                 if not ref_path:
                     raise SampleError("VCF has no ##reference= line; pass --reference")
+                if not reference_override and not os.path.isabs(ref_path):
+                    raise SampleError(
+                        f"VCF header gives only a relative reference ({ref_path!r}); "
+                        "pass the full path with --reference /path/to/" +
+                        os.path.basename(ref_path)
+                    )
                 fasta = IndexedFasta(ref_path)
                 continue
             if rec[0] == "__stats__":
