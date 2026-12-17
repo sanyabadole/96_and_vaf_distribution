@@ -16,12 +16,14 @@ For every system id (tumour target) in the input file:
 <outdir>/
 ├── summary.tsv                       one row per id: OK / SKIPPED / FAILED / DRY_RUN
 └── <id>/
-    ├── <id>.sbs96_all_pass.pdf / .png   SBS96 spectrum, all PASS SNVs
-    ├── <id>.sbs96_high_conf.pdf / .png  SBS96 spectrum, high-confidence SNVs
-    ├── <id>.sbs96.tsv                   the 96 counts of both sets (columns all_pass, high_conf)
-    ├── <id>.vaf_all_pass.pdf / .png     VAF density, all PASS SNVs
-    └── <id>.vaf_high_conf.pdf / .png    VAF density, high-confidence SNVs
+    ├── <id>.sbs96_all_pass.png      SBS96 spectrum, all PASS SNVs
+    ├── <id>.sbs96_high_conf.png     SBS96 spectrum, high-confidence SNVs
+    ├── <id>.sbs96.tsv               the 96 counts of both sets (columns all_pass, high_conf)
+    ├── <id>.vaf_all_pass.png        VAF density, all PASS SNVs
+    └── <id>.vaf_high_conf.png       VAF density, high-confidence SNVs
 ```
+
+Plots are PNG by default. Use `--format pdf` for PDFs instead, or `--format both` for both.
 
 Each plot's title shows the input file name and the filter used.
 
@@ -126,10 +128,16 @@ python isabl_snv_plots.py ids.txt my_plots --reference ... --overwrite
 
 | option | default | description |
 | --- | --- | --- |
-| `--overwrite` | off | Redo ids whose plots already exist. Without it they are SKIPPED. |
+| `--overwrite` | off | Redo ids whose plots already exist in the chosen `--format`. Without it they are SKIPPED. |
 | `--dry-run` | off | Only look up the analyses and VCFs. Nothing is written except `summary.tsv`. |
-| `--dpi N` | `200` | Resolution of the PNG files. |
 | `-h`, `--help` | | Show the help text and exit. |
+
+### Output format
+
+| option | default | description |
+| --- | --- | --- |
+| `--format {png,pdf,both}` | `png` | File type of the plots: PNG only, PDF only, or both. |
+| `--dpi N` | `200` | Resolution of the PNG files. PDFs are vector graphics, so this doesn't affect them. |
 
 ## Safety
 

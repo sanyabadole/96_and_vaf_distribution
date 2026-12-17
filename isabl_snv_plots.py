@@ -10,11 +10,12 @@ For each system id in the input file:
      (the merged SNVs after CaVEMan flagging; --unflagged uses
      .snvs.pass.vcf.gz instead)
   3. Write into <outdir>/<id>/:
-       <id>.sbs96_all_pass.pdf / .png    SBS96 spectrum, all PASS SNVs
-       <id>.sbs96_high_conf.pdf / .png   SBS96 spectrum, high-confidence SNVs
-                                         (PASS and called by >= 2 callers)
-       <id>.vaf_all_pass.pdf / .png      VAF density, all PASS SNVs
-       <id>.vaf_high_conf.pdf / .png     VAF density, high-confidence SNVs
+       <id>.sbs96_all_pass.png     SBS96 spectrum, all PASS SNVs
+       <id>.sbs96_high_conf.png    SBS96 spectrum, high-confidence SNVs
+                                   (PASS and called by >= 2 callers)
+       <id>.vaf_all_pass.png       VAF density, all PASS SNVs
+       <id>.vaf_high_conf.png      VAF density, high-confidence SNVs
+     (PNG by default; --format pdf or --format both for PDFs)
        <id>.sbs96.tsv                    the 96 counts of both sets
   4. Write <outdir>/summary.tsv with one row per id (OK / SKIPPED / FAILED).
 
@@ -453,7 +454,7 @@ def _save(fig, final_path, dpi):
             os.remove(tmp)
 
 
-def plot_sbs96(sid, counts, out_base, title, subtitle, dpi):
+def plot_sbs96(sid, counts, out_base, title, subtitle, dpi, exts):
     import matplotlib.pyplot as plt
 
     values = [counts.get(c, 0) for c in CHANNELS]
@@ -495,7 +496,7 @@ def plot_sbs96(sid, counts, out_base, title, subtitle, dpi):
                  loc="left", fontsize=10, pad=48)
     # (title has 3 lines; pad leaves room for the coloured class bands)
 
-    for ext in ("pdf", "png"):
+    for ext in exts:
         _save(fig, f"{out_base}.{ext}", dpi)
     plt.close(fig)
 
@@ -515,7 +516,7 @@ def gaussian_kde(values, grid):
     return dens / (n * bw * np.sqrt(2 * np.pi))
 
 
-def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, bins, dpi, color):
+def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, bins, dpi, color, exts):
     import matplotlib.pyplot as plt
     import numpy as np
 
@@ -543,7 +544,7 @@ def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, bins, dpi, color):
     ax.set_title(f"{sid}: {title}   (n = {len(vafs):,})\n{subtitle}\n"
                  f"VAF from: {src or '-'}", loc="left", fontsize=8)
 
-    for ext in ("pdf", "png"):
+    for ext in exts:
         _save(fig, f"{out_base}.{ext}", dpi)
     plt.close(fig)
 
@@ -577,7 +578,7 @@ def run_one(sid, args):
     outputs = [os.path.join(sample_dir, f"{sid}.{k}.{e}")
                for k in ("sbs96_all_pass", "sbs96_high_conf",
                          "vaf_all_pass", "vaf_high_conf")
-               for e in ("pdf", "png")]
+               for e in args.exts]
     if not args.overwrite and all(os.path.exists(p) for p in outputs):
         return "SKIPPED", "", "outputs exist (use --overwrite to redo)"
 
@@ -597,17 +598,18 @@ def run_one(sid, args):
     all_filt = f"{base}, any caller"
     plot_sbs96(sid, res["counts"]["all"],
                os.path.join(sample_dir, f"{sid}.sbs96_all_pass"),
-               all_title, f"{name}\n{all_filt}", args.dpi)
+               all_title, f"{name}\n{all_filt}", args.dpi, args.exts)
     plot_sbs96(sid, res["counts"]["hc"],
                os.path.join(sample_dir, f"{sid}.sbs96_high_conf"),
-               "high-confidence SNVs", f"{name}\n{hc_filt}", args.dpi)
+               "high-confidence SNVs", f"{name}\n{hc_filt}", args.dpi, args.exts)
     plot_vaf(sid, res["vafs"]["all"], res["vaf_src"]["all"],
              os.path.join(sample_dir, f"{sid}.vaf_all_pass"),
-             all_title, f"{name}\n{all_filt}", args.vaf_bins, args.dpi, "#4C72B0")
+             all_title, f"{name}\n{all_filt}", args.vaf_bins, args.dpi, "#4C72B0",
+             args.exts)
     plot_vaf(sid, res["vafs"]["hc"], res["vaf_src"]["hc"],
              os.path.join(sample_dir, f"{sid}.vaf_high_conf"),
              "high-confidence SNVs", f"{name}\n{hc_filt}",
-             args.vaf_bins, args.dpi, "#2A7F62")
+             args.vaf_bins, args.dpi, "#2A7F62", args.exts)
     write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"),
                  res["counts"]["all"], res["counts"]["hc"])
 
@@ -685,14 +687,19 @@ def parse_args(argv=None):
 
     g = p.add_argument_group("run control")
     g.add_argument("--overwrite", action="store_true",
-                   help="redo ids whose plots already exist (by default they are "
-                        "SKIPPED)")
+                   help="redo ids whose plots already exist in the chosen --format "
+                        "(by default they are SKIPPED)")
     g.add_argument("--dry-run", action="store_true",
                    help="only look up the analyses and VCFs; writes nothing except "
                         "summary.tsv")
+    g = p.add_argument_group("output format")
+    g.add_argument("--format", default="png", choices=("png", "pdf", "both"),
+                   help="file type of the plots: png, pdf, or both")
     g.add_argument("--dpi", type=int, default=200,
-                   help="resolution of the PNG files")
-    return p.parse_args(argv)
+                   help="resolution of the PNG files (PDFs are vector graphics)")
+    args = p.parse_args(argv)
+    args.exts = ("png", "pdf") if args.format == "both" else (args.format,)
+    return args
 
 
 def main(argv=None):
