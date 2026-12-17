@@ -443,7 +443,8 @@ def write_html(path, sid, kind, rows, data, foot):
 
 
 def write_pdf(path, sid, kind, rows, data, foot):
-    """A4 landscape: page 1 stats + genome-wide plot, then 2 plots per page."""
+    """2 A4 landscape pages: stats + genome-wide plot, then the distance,
+    tumour and germline plots."""
     import io
     import textwrap
 
@@ -480,23 +481,23 @@ def write_pdf(path, sid, kind, rows, data, foot):
         pdf.savefig(fig)
         plt.close(fig)
 
-    def plots_page(pdf, items):
-        fig, axes = plt.subplots(1, 2, figsize=a4)
-        for ax in axes:
-            ax.axis("off")
-        for ax, (title, src) in zip(axes, items):
-            show(ax, title, src)
+    def plots_page(pdf, distance, tumour, germline):
+        """Distance plot (square) on the left at full height; the tumour and
+        germline raw-data plots (wide and short) stacked on the right."""
+        fig = plt.figure(figsize=a4)
+        grid = fig.add_gridspec(2, 2, width_ratios=(1, 1.45), wspace=0.06, hspace=0.12)
+        show(fig.add_subplot(grid[:, 0]), *distance)
+        show(fig.add_subplot(grid[0, 1]), *tumour)
+        show(fig.add_subplot(grid[1, 1]), *germline)
         fig.suptitle(f"{sid}: Battenberg {kind}", fontsize=10, x=0.05, ha="left")
-        fig.tight_layout(rect=(0, 0, 1, 0.96))
+        fig.subplots_adjust(left=0.03, right=0.98, top=0.92, bottom=0.04)
         pdf.savefig(fig)
         plt.close(fig)
 
     def write(tmp):
         with PdfPages(tmp) as pdf:
             first_page(pdf, data["plots"][0])          # the genome-wide plot
-            rest = data["plots"][1:]
-            for i in range(0, len(rest), 2):
-                plots_page(pdf, rest[i:i + 2])
+            plots_page(pdf, *data["plots"][1:4])       # distance, tumour, germline
     _atomic_write(path, write)
 
 
