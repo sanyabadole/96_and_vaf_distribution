@@ -16,10 +16,11 @@ For every system id (tumour target) in the input file:
 <outdir>/
 ├── summary.tsv                       one row per id: OK / SKIPPED / FAILED / DRY_RUN
 └── <id>/
-    ├── <id>.sbs96.pdf / .png         96-channel spectrum (high-confidence SNVs)
-    ├── <id>.sbs96.tsv                the 96 counts behind the plot
-    ├── <id>.vaf_all_pass.pdf / .png  VAF density, all PASS SNVs
-    └── <id>.vaf_high_conf.pdf / .png VAF density, high-confidence SNVs
+    ├── <id>.sbs96_all_pass.pdf / .png   SBS96 spectrum, all PASS SNVs
+    ├── <id>.sbs96_high_conf.pdf / .png  SBS96 spectrum, high-confidence SNVs
+    ├── <id>.sbs96.tsv                   the 96 counts of both sets (columns all_pass, high_conf)
+    ├── <id>.vaf_all_pass.pdf / .png     VAF density, all PASS SNVs
+    └── <id>.vaf_high_conf.pdf / .png    VAF density, high-confidence SNVs
 ```
 
 Each plot's title shows the input file name and the filter used.
@@ -28,8 +29,8 @@ Each plot's title shows the input file name and the filter used.
 
 | set | definition | used for |
 | --- | --- | --- |
-| all PASS | `FILTER == PASS` in the flagged VCF | `vaf_all_pass` |
-| high confidence | all PASS **and** `PASSED_<caller>` set by ≥ `--min-callers` (default 2) of CaVEMan, Mutect and Strelka | `sbs96`, `vaf_high_conf` |
+| all PASS | `FILTER == PASS` in the flagged VCF | `sbs96_all_pass`, `vaf_all_pass` |
+| high confidence | all PASS **and** `PASSED_<caller>` set by ≥ `--min-callers` (default 2) of CaVEMan, Mutect and Strelka | `sbs96_high_conf`, `vaf_high_conf` |
 
 **Why the flagged file.** The `.snvs.pass.vcf.gz` written before flagging still contains
 artifacts that CaVEMan flagging removes. On one test sample the counts were:
@@ -95,7 +96,7 @@ python isabl_snv_plots.py ids.txt my_plots --reference ... --overwrite
 
 | option | default | description |
 | --- | --- | --- |
-| `--min-callers {2,3}` | `2` | Threshold for "high confidence": `FILTER` is PASS and `PASSED_<caller>` is set by at least this many of CaVEMan, Mutect and Strelka. Used for the SBS96 plot and the high-confidence VAF plot. |
+| `--min-callers {2,3}` | `2` | Threshold for "high confidence": `FILTER` is PASS and `PASSED_<caller>` is set by at least this many of CaVEMan, Mutect and Strelka. Used for the high-confidence SBS96 and VAF plots. |
 | `--include-non-pass` | off | Also keep records whose `FILTER` is not PASS, in both the "all" and the high-confidence sets. |
 
 ### VAF
@@ -103,7 +104,7 @@ python isabl_snv_plots.py ids.txt my_plots --reference ... --overwrite
 | option | default | description |
 | --- | --- | --- |
 | `--vaf-caller {caveman,mutect,strelka}` | `strelka` | Caller whose tumour VAF is tried first. Strelka: tier-1 `alt/(ref+alt)` counts. Mutect: `FORMAT/AF`. CaVEMan: `FORMAT/PM`. |
-| `--vaf-no-fallback` | off | Only use `--vaf-caller`. Variants it has no VAF for are left out of the VAF plots but still counted in the SBS96. |
+| `--vaf-no-fallback` | off | Only use `--vaf-caller`. Variants it has no VAF for are left out of the VAF plots but still counted in the SBS96 plots. |
 | `--vaf-bins N` | `50` | Number of histogram bins between VAF 0 and 1, drawn behind the density curve. |
 
 ### Isabl lookup (read-only)

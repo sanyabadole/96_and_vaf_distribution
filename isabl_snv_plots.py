@@ -10,12 +10,12 @@ For each system id in the input file:
      (the merged SNVs after CaVEMan flagging; --unflagged uses
      .snvs.pass.vcf.gz instead)
   3. Write into <outdir>/<id>/:
-       <id>.sbs96.pdf / .png           96-channel trinucleotide spectrum
-                                       (high-confidence SNVs)
-       <id>.vaf_all_pass.pdf / .png    VAF density, all PASS SNVs
-       <id>.vaf_high_conf.pdf / .png   VAF density, high-confidence SNVs
-                                       (PASS and called by >= 2 callers)
-       <id>.sbs96.tsv                  the 96 counts used for the plot
+       <id>.sbs96_all_pass.pdf / .png    SBS96 spectrum, all PASS SNVs
+       <id>.sbs96_high_conf.pdf / .png   SBS96 spectrum, high-confidence SNVs
+                                         (PASS and called by >= 2 callers)
+       <id>.vaf_all_pass.pdf / .png      VAF density, all PASS SNVs
+       <id>.vaf_high_conf.pdf / .png     VAF density, high-confidence SNVs
+       <id>.sbs96.tsv                    the 96 counts of both sets
   4. Write <outdir>/summary.tsv with one row per id (OK / SKIPPED / FAILED).
 
 Safety:
@@ -341,7 +341,7 @@ def channel(context, ref, alt):
 
 
 def process_vcf(vcf, reference_override, args):
-    counts = Counter()                     # SBS96, high-confidence set
+    counts = {"all": Counter(), "hc": Counter()}   # SBS96 per variant set
     vafs = {"all": [], "hc": []}
     vaf_src = {"all": Counter(), "hc": Counter()}
     n_hc = 0
@@ -381,8 +381,7 @@ def process_vcf(vcf, reference_override, args):
                     vafs["hc"].append(vaf)
                     vaf_src["hc"][src] += 1
 
-            # The reference sanity checks run on every SNV; only
-            # high-confidence SNVs go into the SBS96 spectrum.
+            # The reference sanity checks run on every SNV.
 
             fchrom = fasta.resolve(chrom)
             if fchrom is None:
@@ -396,8 +395,9 @@ def process_vcf(vcf, reference_override, args):
             if ch is None:
                 no_context += 1
                 continue
+            counts["all"][ch] += 1
             if hc:
-                counts[ch] += 1
+                counts["hc"][ch] += 1
     finally:
         if fasta:
             fasta.close()
@@ -453,7 +453,7 @@ def _save(fig, final_path, dpi):
             os.remove(tmp)
 
 
-def plot_sbs96(sid, counts, out_base, subtitle, dpi):
+def plot_sbs96(sid, counts, out_base, title, subtitle, dpi):
     import matplotlib.pyplot as plt
 
     values = [counts.get(c, 0) for c in CHANNELS]
@@ -491,7 +491,7 @@ def plot_sbs96(sid, counts, out_base, subtitle, dpi):
     ax.spines["right"].set_visible(False)
     ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
     ax.set_axisbelow(True)
-    ax.set_title(f"{sid}   (n = {total:,} SNVs)\n{subtitle}",
+    ax.set_title(f"{sid}: {title}   (n = {total:,} SNVs)\n{subtitle}",
                  loc="left", fontsize=10, pad=48)
     # (title has 3 lines; pad leaves room for the coloured class bands)
 
@@ -548,14 +548,14 @@ def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, bins, dpi, color):
     plt.close(fig)
 
 
-def write_counts(path, counts):
+def write_counts(path, counts_all, counts_hc):
     d, base = os.path.split(path)
     fd, tmp = tempfile.mkstemp(prefix=f".{base}.", dir=d)
     try:
         with os.fdopen(fd, "w") as fh:
-            fh.write("MutationType\tcount\n")
+            fh.write("MutationType\tall_pass\thigh_conf\n")
             for c in CHANNELS:
-                fh.write(f"{c}\t{counts.get(c, 0)}\n")
+                fh.write(f"{c}\t{counts_all.get(c, 0)}\t{counts_hc.get(c, 0)}\n")
         os.chmod(tmp, _umask_mode())
         os.replace(tmp, path)
     finally:
@@ -575,7 +575,8 @@ def run_one(sid, args):
         raise SampleError(f"refusing to write outside {args.outdir}")
 
     outputs = [os.path.join(sample_dir, f"{sid}.{k}.{e}")
-               for k in ("sbs96", "vaf_all_pass", "vaf_high_conf")
+               for k in ("sbs96_all_pass", "sbs96_high_conf",
+                         "vaf_all_pass", "vaf_high_conf")
                for e in ("pdf", "png")]
     if not args.overwrite and all(os.path.exists(p) for p in outputs):
         return "SKIPPED", "", "outputs exist (use --overwrite to redo)"
@@ -592,21 +593,29 @@ def run_one(sid, args):
     base = "PASS" if not args.include_non_pass else "any FILTER"
     hc_filt = f"{base}, called by >= {args.min_callers} of caveman/mutect/strelka"
     name = os.path.basename(vcf)
-    plot_sbs96(sid, res["counts"], os.path.join(sample_dir, f"{sid}.sbs96"),
-               f"{name}\n{hc_filt}", args.dpi)
+    all_title = "all PASS SNVs" if not args.include_non_pass else "all SNVs"
+    all_filt = f"{base}, any caller"
+    plot_sbs96(sid, res["counts"]["all"],
+               os.path.join(sample_dir, f"{sid}.sbs96_all_pass"),
+               all_title, f"{name}\n{all_filt}", args.dpi)
+    plot_sbs96(sid, res["counts"]["hc"],
+               os.path.join(sample_dir, f"{sid}.sbs96_high_conf"),
+               "high-confidence SNVs", f"{name}\n{hc_filt}", args.dpi)
     plot_vaf(sid, res["vafs"]["all"], res["vaf_src"]["all"],
              os.path.join(sample_dir, f"{sid}.vaf_all_pass"),
-             "all PASS SNVs" if not args.include_non_pass else "all SNVs",
-             f"{name}\n{base}, any caller", args.vaf_bins, args.dpi, "#4C72B0")
+             all_title, f"{name}\n{all_filt}", args.vaf_bins, args.dpi, "#4C72B0")
     plot_vaf(sid, res["vafs"]["hc"], res["vaf_src"]["hc"],
              os.path.join(sample_dir, f"{sid}.vaf_high_conf"),
              "high-confidence SNVs", f"{name}\n{hc_filt}",
              args.vaf_bins, args.dpi, "#2A7F62")
-    write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"), res["counts"])
+    write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"),
+                 res["counts"]["all"], res["counts"]["hc"])
 
     st = res["stats"]
     msg = (f"records={st.get('records', 0)} pass_snvs={st.get('kept', 0)} "
-           f"high_conf={res['n_hc']} in_sbs96={sum(res['counts'].values())} "
+           f"high_conf={res['n_hc']} "
+           f"sbs96_all={sum(res['counts']['all'].values())} "
+           f"sbs96_hc={sum(res['counts']['hc'].values())} "
            f"ref_mismatch={res['mismatches']} no_context={res['no_context']}")
     return "OK", vcf, msg
 
@@ -638,7 +647,7 @@ def parse_args(argv=None):
     g.add_argument("--min-callers", type=int, default=2, choices=(2, 3),
                    help="'high confidence' = FILTER is PASS and PASSED_<caller> is set "
                         "by at least this many of caveman/mutect/strelka. Used for the "
-                        "SBS96 plot and the high-confidence VAF plot")
+                        "high-confidence SBS96 and VAF plots")
     g.add_argument("--include-non-pass", action="store_true",
                    help="also keep records whose FILTER column is not PASS, in both "
                         "the 'all' and the high-confidence sets")
@@ -649,7 +658,7 @@ def parse_args(argv=None):
                         "alt/(ref+alt) counts; mutect: FORMAT/AF; caveman: FORMAT/PM")
     g.add_argument("--vaf-no-fallback", action="store_true",
                    help="only use --vaf-caller; variants it has no VAF for are left "
-                        "out of the VAF plots (still counted in the SBS96)")
+                        "out of the VAF plots (still counted in the SBS96 plots)")
     g.add_argument("--vaf-bins", type=int, default=50,
                    help="number of histogram bins between VAF 0 and 1 drawn behind "
                         "the density curve")
