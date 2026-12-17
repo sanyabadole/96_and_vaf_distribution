@@ -50,8 +50,25 @@ file without being told, so one batch never mixes the two. Use `--unflagged` to 
 
 By default the VAF is Strelka's tumour tier-1 base counts, `alt / (ref + alt)`. If Strelka has no
 value for a variant, the script uses Mutect's `FORMAT/AF` and then CaVEMan's `FORMAT/PM`. Each plot
-lists how many VAFs came from each caller. The plots show a density histogram with a Gaussian
-density curve (Scott's bandwidth) and the median.
+lists how many VAFs came from each caller.
+
+### What the VAF plots show
+
+- **A density histogram and a smoothed density curve** (Gaussian KDE). The smoothing width is set
+  by Silverman's robust rule, which a few high-VAF outliers can't inflate. It is at least 0.005, so
+  large samples don't show spikes at VAFs that are simple fractions of the read depth (1/2, 1/3, …).
+  Use `--vaf-bandwidth` to set it directly.
+- **The median VAF**, shown as a red dashed line.
+- **Labelled peaks**, shown as grey dotted lines. A peak is labelled only if it rises at least
+  `--peak-min-frac` (default 10%) of the tallest peak above the valleys on either side of it
+  (its *prominence*). Small wiggles and bumps in the tail aren't labelled. Lower the value to
+  label smaller peaks, or use `--no-peaks` to turn labels off. The peak VAFs are also listed in
+  `summary.tsv` (`vaf_peaks_all`, `vaf_peaks_hc`), so you can scan a whole batch without
+  opening every plot.
+- **An x-axis fitted to the data.** By default the axis ends just past the 99.5th percentile of
+  the VAFs, rounded up to 0.05, and never shorter than 0–0.25 or longer than 0–1. This keeps
+  low-purity samples readable. When the axis is cut short, the title says how many SNVs lie beyond it.
+  Use `--vaf-xmax 1` for the full 0–1 range, or any number to fix the axis across samples.
 
 ## Requirements
 
@@ -107,7 +124,11 @@ python isabl_snv_plots.py ids.txt my_plots --reference ... --overwrite
 | --- | --- | --- |
 | `--vaf-caller {caveman,mutect,strelka}` | `strelka` | Caller whose tumour VAF is tried first. Strelka: tier-1 `alt/(ref+alt)` counts. Mutect: `FORMAT/AF`. CaVEMan: `FORMAT/PM`. |
 | `--vaf-no-fallback` | off | Only use `--vaf-caller`. Variants it has no VAF for are left out of the VAF plots but still counted in the SBS96 plots. |
-| `--vaf-bins N` | `50` | Number of histogram bins between VAF 0 and 1, drawn behind the density curve. |
+| `--vaf-bins N` | `50` | Number of histogram bins between 0 and the x-axis limit, drawn behind the density curve. |
+| `--vaf-xmax {auto,X}` | `auto` | Right edge of the VAF x-axis: a number in (0, 1], or `auto` = 99.5th percentile of the VAFs + 10%, rounded up to 0.05, between 0.25 and 1. The title shows how many SNVs lie beyond the edge. Use `1` for the full range. |
+| `--vaf-bandwidth {auto,X}` | `auto` | Smoothing width of the density curve, in VAF units. `auto` = Silverman's robust rule, at least 0.005. Larger = smoother. |
+| `--peak-min-frac F` | `0.1` | Label a density peak only if it rises at least this fraction of the tallest peak above the valleys around it (its prominence). Lower = more peaks labelled. |
+| `--no-peaks` | off | Don't mark or label density peaks. |
 
 ### Isabl lookup (read-only)
 

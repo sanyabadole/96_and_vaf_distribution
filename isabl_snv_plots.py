@@ -501,14 +501,29 @@ def plot_sbs96(sid, counts, out_base, title, subtitle, dpi, exts):
     plt.close(fig)
 
 
-def gaussian_kde(values, grid):
-    """Gaussian KDE (Scott's bandwidth) using numpy only."""
+BW_FLOOR = 0.005
+
+
+def gaussian_kde(values, grid, bandwidth="auto"):
+    """Gaussian KDE using numpy only.
+
+    bandwidth="auto": Silverman's robust rule, 0.9 * min(sd, IQR / 1.34) *
+    n^-1/5, but at least BW_FLOOR. The IQR keeps a few high-VAF outliers from
+    over-smoothing the main peak of low-purity samples; the floor stops large
+    samples from showing spikes at VAFs that are simple fractions of the read
+    depth (1/2, 1/3, 2/60, ...). A number sets the bandwidth directly.
+    """
     import numpy as np
 
     x = np.asarray(values, dtype=float)
     n = x.size
     sd = x.std(ddof=1) if n > 1 else 0.0
-    bw = sd * n ** (-1 / 5) if sd > 0 else 0.02
+    iqr = float(np.subtract(*np.percentile(x, [75, 25]))) if n > 1 else 0.0
+    spread = min(sd, iqr / 1.34) if iqr > 0 else sd
+    if bandwidth == "auto":
+        bw = max(0.9 * spread * n ** (-1 / 5) if spread > 0 else 0.02, BW_FLOOR)
+    else:
+        bw = float(bandwidth)
     dens = np.zeros_like(grid)
     for start in range(0, n, 20000):      # chunk to keep memory bounded
         chunk = x[start:start + 20000]
@@ -516,37 +531,117 @@ def gaussian_kde(values, grid):
     return dens / (n * bw * np.sqrt(2 * np.pi))
 
 
-def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, bins, dpi, color, exts):
+def kde_peaks(grid, dens, min_frac):
+    """Indices of local maxima of `dens` whose prominence is at least
+    `min_frac` of the tallest peak.
+
+    Prominence = how far a peak rises above the higher of the two lowest
+    points between it and a taller peak (or the edge) on each side. This
+    ignores small wiggles on the shoulder of a big peak.
+    """
+    import numpy as np
+
+    d = np.asarray(dens)
+    if d.size < 3 or d.max() <= 0:
+        return []
+    maxima = [i for i in range(1, d.size - 1)
+              if d[i] > d[i - 1] and d[i] >= d[i + 1]]
+    top = d.max()
+    peaks = []
+    for i in maxima:
+        left = i
+        while left > 0 and d[left - 1] <= d[i]:
+            left -= 1
+        right = i
+        while right < d.size - 1 and d[right + 1] <= d[i]:
+            right += 1
+        base = max(d[left:i + 1].min(), d[i:right + 1].min())
+        if d[i] - base >= min_frac * top:
+            peaks.append(i)
+    return peaks
+
+
+def vaf_xmax(vafs, setting):
+    """Right edge of the VAF x-axis: a number, or 'auto'.
+
+    auto = 99.5th percentile of the VAFs plus 10%, rounded up to 0.05,
+    at least 0.25 and at most 1.
+    """
+    import math
+    import numpy as np
+
+    if setting != "auto":
+        return float(setting)
+    if not vafs:
+        return 1.0
+    q = float(np.percentile(vafs, 99.5)) * 1.1
+    return min(1.0, max(0.25, math.ceil(q * 20) / 20))
+
+
+def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, args, color):
+    """Density histogram + KDE + median + labelled peaks. Returns the peak VAFs."""
     import matplotlib.pyplot as plt
     import numpy as np
 
+    xmax = vaf_xmax(vafs, args.vaf_xmax)
+    peaks_x = []
+    above = 0
     fig, ax = plt.subplots(figsize=(7, 4.5))
     if vafs:
-        ax.hist(vafs, bins=bins, range=(0, 1), density=True, color=color,
-                alpha=0.35, edgecolor="white", linewidth=0.4)
-        grid = np.linspace(0, 1, 501)
-        ax.plot(grid, gaussian_kde(vafs, grid), color=color, linewidth=1.8,
+        x = np.asarray(vafs, dtype=float)
+        n = x.size
+        above = int((x > xmax).sum())
+        # Histogram normalised by ALL values, so the bars match the KDE even
+        # when some VAFs lie to the right of the axis.
+        edges = np.linspace(0, xmax, args.vaf_bins + 1)
+        hist, _ = np.histogram(x, bins=edges)
+        width = edges[1] - edges[0]
+        bars = hist / (n * width)
+        ax.bar(edges[:-1], bars, width=width, align="edge",
+               color=color, alpha=0.35, edgecolor="white", linewidth=0.4)
+
+        grid = np.linspace(0, 1, 2001)          # KDE over the full VAF range
+        dens = gaussian_kde(x, grid, args.vaf_bandwidth)
+        shown = grid <= xmax
+        ax.plot(grid[shown], dens[shown], color=color, linewidth=1.8,
                 label="density (KDE)")
-        s = sorted(vafs)
-        med = s[len(s) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) / 2
+
+        med = float(np.median(x))
         ax.axvline(med, color="#C44E52", linestyle="--", linewidth=1,
                    label=f"median {med:.2f}")
+
+        if not args.no_peaks:
+            ymax = dens[shown].max()
+            first = True
+            for i in kde_peaks(grid, dens, args.peak_min_frac):
+                px = float(grid[i])
+                if px > xmax:
+                    continue
+                peaks_x.append(round(px, 3))
+                ax.axvline(px, color="#555555", linestyle=":", linewidth=0.9,
+                           label="peak" if first else None)
+                first = False
+                ax.text(px + xmax * 0.01, min(dens[i], ymax) * 1.02, f"{px:.2f}",
+                        fontsize=9, color="#333333", va="bottom")
+        ax.set_ylim(0, max(dens[shown].max(), bars.max()) * 1.15)
         ax.legend(frameon=False, fontsize=9)
     else:
         ax.text(0.5, 0.5, "no VAF values", ha="center", transform=ax.transAxes)
-    ax.set_xlim(0, 1)
-    ax.set_ylim(bottom=0)
+        ax.set_ylim(bottom=0)
+    ax.set_xlim(0, xmax)
     ax.set_xlabel("Variant allele fraction (tumour)")
     ax.set_ylabel("Density")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     src = ", ".join(f"{k} {v:,}" for k, v in vaf_src.most_common())
+    cut = f"   |   x-axis cut at {xmax:.2f}: {above:,} SNVs above" if xmax < 1 else ""
     ax.set_title(f"{sid}: {title}   (n = {len(vafs):,})\n{subtitle}\n"
-                 f"VAF from: {src or '-'}", loc="left", fontsize=8)
+                 f"VAF from: {src or '-'}{cut}", loc="left", fontsize=8)
 
-    for ext in exts:
-        _save(fig, f"{out_base}.{ext}", dpi)
+    for ext in args.exts:
+        _save(fig, f"{out_base}.{ext}", args.dpi)
     plt.close(fig)
+    return peaks_x
 
 
 def write_counts(path, counts_all, counts_hc):
@@ -602,14 +697,12 @@ def run_one(sid, args):
     plot_sbs96(sid, res["counts"]["hc"],
                os.path.join(sample_dir, f"{sid}.sbs96_high_conf"),
                "high-confidence SNVs", f"{name}\n{hc_filt}", args.dpi, args.exts)
-    plot_vaf(sid, res["vafs"]["all"], res["vaf_src"]["all"],
-             os.path.join(sample_dir, f"{sid}.vaf_all_pass"),
-             all_title, f"{name}\n{all_filt}", args.vaf_bins, args.dpi, "#4C72B0",
-             args.exts)
-    plot_vaf(sid, res["vafs"]["hc"], res["vaf_src"]["hc"],
-             os.path.join(sample_dir, f"{sid}.vaf_high_conf"),
-             "high-confidence SNVs", f"{name}\n{hc_filt}",
-             args.vaf_bins, args.dpi, "#2A7F62", args.exts)
+    peaks_all = plot_vaf(sid, res["vafs"]["all"], res["vaf_src"]["all"],
+                         os.path.join(sample_dir, f"{sid}.vaf_all_pass"),
+                         all_title, f"{name}\n{all_filt}", args, "#4C72B0")
+    peaks_hc = plot_vaf(sid, res["vafs"]["hc"], res["vaf_src"]["hc"],
+                        os.path.join(sample_dir, f"{sid}.vaf_high_conf"),
+                        "high-confidence SNVs", f"{name}\n{hc_filt}", args, "#2A7F62")
     write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"),
                  res["counts"]["all"], res["counts"]["hc"])
 
@@ -618,8 +711,34 @@ def run_one(sid, args):
            f"high_conf={res['n_hc']} "
            f"sbs96_all={sum(res['counts']['all'].values())} "
            f"sbs96_hc={sum(res['counts']['hc'].values())} "
-           f"ref_mismatch={res['mismatches']} no_context={res['no_context']}")
+           f"ref_mismatch={res['mismatches']} no_context={res['no_context']} "
+           f"vaf_peaks_all={','.join(map(str, peaks_all)) or '-'} "
+           f"vaf_peaks_hc={','.join(map(str, peaks_hc)) or '-'}")
     return "OK", vcf, msg
+
+
+def _xmax_arg(value):
+    if value == "auto":
+        return value
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be 'auto' or a number in (0, 1]")
+    if not 0 < v <= 1:
+        raise argparse.ArgumentTypeError("must be 'auto' or a number in (0, 1]")
+    return v
+
+
+def _bw_arg(value):
+    if value == "auto":
+        return value
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be 'auto' or a number > 0")
+    if v <= 0:
+        raise argparse.ArgumentTypeError("must be 'auto' or a number > 0")
+    return v
 
 
 class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter,
@@ -662,8 +781,23 @@ def parse_args(argv=None):
                    help="only use --vaf-caller; variants it has no VAF for are left "
                         "out of the VAF plots (still counted in the SBS96 plots)")
     g.add_argument("--vaf-bins", type=int, default=50,
-                   help="number of histogram bins between VAF 0 and 1 drawn behind "
-                        "the density curve")
+                   help="number of histogram bins between 0 and the x-axis limit, "
+                        "drawn behind the density curve")
+    g.add_argument("--vaf-xmax", default="auto", type=_xmax_arg,
+                   help="right edge of the VAF x-axis: a number in (0, 1], or "
+                        "'auto' = 99.5th percentile of the VAFs + 10%%, rounded up "
+                        "to 0.05, between 0.25 and 1. The number of SNVs beyond the "
+                        "edge is shown in the title. Use 1 for the full range")
+    g.add_argument("--vaf-bandwidth", default="auto", type=_bw_arg,
+                   help="smoothing of the density curve (Gaussian KDE bandwidth, "
+                        "in VAF units). 'auto' = Silverman's robust rule, at least "
+                        f"{BW_FLOOR}. Larger = smoother")
+    g.add_argument("--peak-min-frac", type=float, default=0.1,
+                   help="label a density peak only if it rises at least this "
+                        "fraction of the tallest peak above the valleys around it "
+                        "(its prominence). Lower = more peaks labelled")
+    g.add_argument("--no-peaks", action="store_true",
+                   help="don't mark or label density peaks")
 
     g = p.add_argument_group("Isabl lookup (read-only)")
     g.add_argument("--app-name", default="ANNOT_SNVS",
