@@ -6,21 +6,27 @@ ANNOT_SNVS results.
 For each system id in the input file:
   1. Ask the Isabl API for the ANNOT_SNVS analysis whose target is that id
      (read-only GET requests; nothing in Isabl is modified).
-  2. Find <storage_url>/merged/<id>_vs_<normal>.snvs.pass.flagged.vcf.gz
-     (the merged SNVs after CaVEMan flagging; --unflagged uses
-     .snvs.pass.vcf.gz instead)
-  3. Write into <outdir>/<id>/:
-       <id>.sbs96_all_pass.png     SBS96 spectrum, all PASS SNVs
-       <id>.sbs96_high_conf.png    SBS96 spectrum, high-confidence SNVs
-                                   (PASS and called by >= 2 callers)
-       <id>.vaf_all_pass.png       VAF density, all PASS SNVs
-       <id>.vaf_high_conf.png      VAF density, high-confidence SNVs
+  2. Read <storage_url>/pass/<id>_vs_<normal>.snvs.output.annot.tsv.gz
+     (the annotated SNVs, after CaVEMan flagging; one row per variant).
+  3. Split the SNVs into two sets:
+       unfiltered  every SNV in the TSV
+       filtered    called by all 3 callers (CALLED_BY), or by exactly 2
+                   callers and FLAGS_ALL is PASS
+  4. Write into <outdir>/<id>/:
+       <id>.sbs96_unfiltered.png    SBS96 spectrum, unfiltered SNVs
+       <id>.sbs96_filtered.png      SBS96 spectrum, filtered SNVs
+       <id>.vaf_unfiltered.png      VAF density, unfiltered SNVs
+       <id>.vaf_filtered.png        VAF density, filtered SNVs
+       <id>.sbs96.tsv               the 96 counts of both sets
      (PNG by default; --format pdf or --format both for PDFs)
-       <id>.sbs96.tsv                    the 96 counts of both sets
-  4. Write <outdir>/summary.tsv with one row per id (OK / SKIPPED / FAILED).
+  5. Write <outdir>/summary.tsv with one row per id (OK / SKIPPED / FAILED).
+
+The trinucleotide context comes from the TSV's CONTEXT_5 / CONTEXT_3
+columns and the VAF from TARGET_VAF_MEAN (--vaf-column), so no reference
+FASTA is needed.
 
 Safety:
-  * Input VCFs and the reference FASTA are only ever opened read-only.
+  * Input files are only ever opened read-only.
   * Nothing is written outside <outdir>.  Ids are validated so they cannot
     escape <outdir> (no '/', '..', etc.).
   * Existing outputs are never overwritten unless --overwrite is given.
@@ -28,19 +34,18 @@ Safety:
     leaves a half-written plot behind.
   * If Isabl returns more than one candidate analysis, the id fails, unless
     --pick-latest is given.
-  * The REF base of every variant is checked against the reference FASTA. If
-    too many mismatch (wrong genome build), the id fails instead of making a
-    misleading plot.
+  * The TSV is checked before plotting: required columns present, every row
+    complete, caller codes recognised, contexts usable. Anything unexpected
+    fails that id instead of making a misleading plot.
   * One bad id never stops the others; exit code is 1 if any id failed.
 
 Examples:
   # check the Isabl lookup first (writes only summary.tsv)
   python isabl_snv_plots.py ids.txt out_dir --dry-run
   # make the plots
-  python isabl_snv_plots.py ids.txt out_dir \\
-      --reference /path/to/GRCh37d5/genome/gr37.fasta
+  python isabl_snv_plots.py ids.txt out_dir
   # redo ids that already have plots
-  python isabl_snv_plots.py ids.txt out_dir --reference ... --overwrite
+  python isabl_snv_plots.py ids.txt out_dir --overwrite
 """
 
 import argparse
@@ -59,7 +64,15 @@ from collections import Counter
 # --------------------------------------------------------------------------- #
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
-CALLERS = ("caveman", "mutect", "strelka")
+CALLER_CODES = {"C": "caveman", "M": "mutect", "S": "strelka"}
+TSV_SUFFIX = ".snvs.output.annot.tsv.gz"
+REQUIRED_COLUMNS = ("CHR", "START", "REF", "ALT", "CONTEXT_5", "CONTEXT_3",
+                    "CALLED_BY", "FLAGS_ALL")
+MISSING = ("", "NA", ".", "nan", "NaN", "None")
+MAX_NO_CONTEXT = 0.01     # fail an id if more SNVs than this have no context
+FILTER_RULE = "called by 3 callers, or by 2 with FLAGS_ALL = PASS"
+SETS = ("unfiltered", "filtered")
+
 COMP = str.maketrans("ACGTN", "TGCAN")
 BASES = "ACGT"
 SUBS = ("C>A", "C>G", "C>T", "T>A", "T>C", "T>G")
@@ -159,181 +172,52 @@ def find_analysis(sid, app_name, app_version, pick_latest):
     return succeeded[-1]
 
 
-def find_vcf(sid, storage_url, flagged=True):
-    """Return merged/<sid>_vs_<normal>.snvs.pass[.flagged].vcf.gz.
-
-    With flagged=True a missing flagged file is an error: we never fall back
-    to the unflagged file silently, so a batch never mixes the two.
-    """
-    merged = os.path.join(storage_url, "merged")
-    if not os.path.isdir(merged):
-        raise SampleError(f"merged directory not found: {merged}")
-    suffix = ".snvs.pass.flagged.vcf.gz" if flagged else ".snvs.pass.vcf.gz"
+def find_tsv(sid, storage_url):
+    """Return pass/<sid>_vs_<normal>.snvs.output.annot.tsv.gz."""
+    pass_dir = os.path.join(storage_url, "pass")
+    if not os.path.isdir(pass_dir):
+        raise SampleError(f"pass directory not found: {pass_dir}")
     sid_glob = glob.escape(sid)
     hits = sorted(
-        set(glob.glob(os.path.join(merged, f"{sid_glob}_vs_*{suffix}")))
-        | set(glob.glob(os.path.join(merged, f"{sid_glob}{suffix}")))
+        set(glob.glob(os.path.join(pass_dir, f"{sid_glob}_vs_*{TSV_SUFFIX}")))
+        | set(glob.glob(os.path.join(pass_dir, f"{sid_glob}{TSV_SUFFIX}")))
     )
     if not hits:
-        hint = (" (CaVEMan flagging may not have run for this analysis; use "
-                "--unflagged to read the unflagged file on purpose)") if flagged else ""
-        raise SampleError(f"no {sid}*{suffix} in {merged}{hint}")
+        raise SampleError(f"no {sid}*{TSV_SUFFIX} in {pass_dir}")
     if len(hits) > 1:
-        raise SampleError(f"several {suffix} files in {merged}: {hits}")
+        raise SampleError(f"several {TSV_SUFFIX} files in {pass_dir}: {hits}")
     return hits[0]
 
 
 # --------------------------------------------------------------------------- #
-# Reference FASTA (indexed, read-only, no external dependencies)
+# Annotated TSV parsing
 # --------------------------------------------------------------------------- #
 
 
-class IndexedFasta:
-    """Minimal random-access reader using the samtools .fai index."""
-
-    def __init__(self, path):
-        fai = path + ".fai"
-        if not os.path.isfile(path):
-            raise SampleError(f"reference FASTA not found: {path}")
-        if not os.path.isfile(fai):
-            raise SampleError(f"reference index not found: {fai} (samtools faidx)")
-        if path.endswith(".gz"):
-            raise SampleError("gzipped FASTA is not supported; use the plain .fa")
-        self.path = path
-        self.index = {}
-        with open(fai) as fh:
-            for line in fh:
-                name, length, offset, linebases, linewidth = line.split("\t")[:5]
-                self.index[name] = tuple(
-                    map(int, (length, offset, linebases, linewidth))
-                )
-        self.fh = open(path, "rb")
-
-    def close(self):
-        self.fh.close()
-
-    def resolve(self, chrom):
-        if chrom in self.index:
-            return chrom
-        alt = chrom[3:] if chrom.startswith("chr") else "chr" + chrom
-        if alt in self.index:
-            return alt
-        if chrom in ("MT", "chrM"):
-            for c in ("MT", "chrM", "M"):
-                if c in self.index:
-                    return c
-        return None
-
-    def fetch(self, chrom, start, end):
-        """0-based half-open [start, end). Returns '' if out of range."""
-        length, offset, linebases, linewidth = self.index[chrom]
-        if start < 0 or end > length:
-            return ""
-        first = offset + (start // linebases) * linewidth + start % linebases
-        last = offset + ((end - 1) // linebases) * linewidth + (end - 1) % linebases
-        self.fh.seek(first)
-        raw = self.fh.read(last - first + 1)
-        return raw.replace(b"\n", b"").replace(b"\r", b"").decode().upper()
+def parse_callers(called_by, lineno):
+    """'M,S' -> {'mutect', 'strelka'}. Unknown codes are an error."""
+    if called_by in MISSING:
+        return set()
+    callers = set()
+    for code in called_by.split(","):
+        code = code.strip()
+        if code not in CALLER_CODES:
+            raise SampleError(
+                f"line {lineno}: unknown caller code {code!r} in CALLED_BY "
+                f"{called_by!r} (expected {', '.join(CALLER_CODES)})"
+            )
+        callers.add(CALLER_CODES[code])
+    return callers
 
 
-# --------------------------------------------------------------------------- #
-# VCF parsing
-# --------------------------------------------------------------------------- #
-
-
-def _fmt(format_keys, sample_field):
-    if sample_field in (".", "./.", ""):
-        return {}
-    return dict(zip(format_keys, sample_field.split(":")))
-
-
-def _num(x):
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return None
-    return v if v == v else None  # drop NaN
-
-
-def vaf_strelka(f, ref, alt):
-    """Strelka SNV VAF from tier-1 base counts: alt / (ref + alt)."""
-    try:
-        r = int(f[f"{ref}U"].split(",")[0])
-        a = int(f[f"{alt}U"].split(",")[0])
-    except (KeyError, ValueError):
-        return None
-    return a / (r + a) if r + a > 0 else None
-
-
-def vaf_mutect(f, ref, alt):
-    return _num(f.get("AF", "").split(",")[0])
-
-
-def vaf_caveman(f, ref, alt):
-    return _num(f.get("PM"))
-
-
-VAF_FUNCS = {"strelka": vaf_strelka, "mutect": vaf_mutect, "caveman": vaf_caveman}
-
-
-def parse_vcf(vcf, pass_only, vaf_order):
-    """Yield (chrom, pos, ref, alt, vaf, vaf_source, n_callers) for SNVs."""
-    header_ref = None
-    tumor_cols = {}
-    stats = Counter()
-
-    with gzip.open(vcf, "rt") as fh:
-        for line in fh:
-            if line.startswith("##"):
-                if line.startswith("##reference="):
-                    header_ref = line.strip().split("=", 1)[1]
-                continue
-            if line.startswith("#CHROM"):
-                cols = line.rstrip("\n").split("\t")
-                for i, c in enumerate(cols):
-                    for caller in CALLERS:
-                        if c.lower() in (f"{caller}_tumor", f"{caller}_tumour"):
-                            tumor_cols[caller] = i
-                if not tumor_cols:
-                    raise SampleError(f"no <caller>_TUMOR columns in VCF header: {cols[9:]}")
-                yield ("__header__", header_ref, tumor_cols)
-                continue
-
-            stats["records"] += 1
-            p = line.rstrip("\n").split("\t")
-            ref, alt, filt, info = p[3].upper(), p[4].upper(), p[6], p[7]
-            if len(ref) != 1 or len(alt) != 1 or ref not in BASES or alt not in BASES:
-                stats["not_snv"] += 1
-                continue
-            if pass_only and filt != "PASS":
-                stats["filtered_not_pass"] += 1
-                continue
-            info_flags = set(info.split(";"))
-            n_callers = sum(f"PASSED_{c}" in info_flags for c in CALLERS)
-
-            keys = p[8].split(":")
-            vaf, src = None, None
-            for caller in vaf_order:
-                if caller in tumor_cols:
-                    f = _fmt(keys, p[tumor_cols[caller]])
-                    v = VAF_FUNCS[caller](f, ref, alt) if f else None
-                    if v is not None:
-                        vaf, src = v, caller
-                        break
-            stats["kept"] += 1
-            yield (p[0], int(p[1]), ref, alt, vaf, src, n_callers)
-
-    yield ("__stats__", stats, None)
-
-
-# --------------------------------------------------------------------------- #
-# SBS96 / VAF computation
-# --------------------------------------------------------------------------- #
+def is_filtered(n_callers, flags_all):
+    """3 callers, or exactly 2 callers with FLAGS_ALL = PASS."""
+    return n_callers >= 3 or (n_callers == 2 and flags_all == "PASS")
 
 
 def channel(context, ref, alt):
     """Pyrimidine-centred COSMIC channel, e.g. 'A[C>T]G'; None if ambiguous."""
-    if len(context) != 3 or "N" in context or context[1] != ref:
+    if len(context) != 3 or any(b not in BASES for b in context) or context[1] != ref:
         return None
     if ref in "GA":
         context = context.translate(COMP)[::-1]
@@ -341,90 +225,106 @@ def channel(context, ref, alt):
     return f"{context[0]}[{context[1]}>{alt}]{context[2]}"
 
 
-def process_vcf(vcf, reference_override, args):
-    counts = {"all": Counter(), "hc": Counter()}   # SBS96 per variant set
-    vafs = {"all": [], "hc": []}
-    vaf_src = {"all": Counter(), "hc": Counter()}
-    n_hc = 0
-    fasta = None
-    ref_path = None
-    mismatches = no_context = 0
+def process_tsv(path, args):
+    """Read the annotated TSV and build SBS96 counts and VAFs for both sets."""
+    counts = {k: Counter() for k in SETS}
+    vafs = {k: [] for k in SETS}
+    n_set = Counter()
+    vaf_missing = Counter()
     stats = Counter()
-    vaf_order = [args.vaf_caller] + [c for c in CALLERS if c != args.vaf_caller]
-    if args.vaf_no_fallback:
-        vaf_order = [args.vaf_caller]
+    callers_seen = set()
+    seen = set()
+    header = None
 
-    try:
-        for rec in parse_vcf(vcf, not args.include_non_pass, vaf_order):
-            if rec[0] == "__header__":
-                ref_path = reference_override or rec[1]
-                if not ref_path:
-                    raise SampleError("VCF has no ##reference= line; pass --reference")
-                if not reference_override and not os.path.isabs(ref_path):
-                    raise SampleError(
-                        f"VCF header gives only a relative reference ({ref_path!r}); "
-                        "pass the full path with --reference /path/to/" +
-                        os.path.basename(ref_path)
-                    )
-                fasta = IndexedFasta(ref_path)
+    with gzip.open(path, "rt") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if line.startswith("##"):
                 continue
-            if rec[0] == "__stats__":
-                stats = rec[1]
+            fields = line.rstrip("\n").split("\t")
+            if header is None:
+                header = {name: i for i, name in enumerate(fields)}
+                needed = REQUIRED_COLUMNS + (args.vaf_column,)
+                missing = [c for c in needed if c not in header]
+                if missing:
+                    raise SampleError(f"missing column(s) in TSV: {', '.join(missing)}")
+                ncol = len(fields)
+                col = {c: header[c] for c in needed}
                 continue
+            if len(fields) != ncol:
+                raise SampleError(
+                    f"line {lineno}: {len(fields)} fields, header has {ncol} "
+                    "(truncated or corrupt file?)"
+                )
 
-            chrom, pos, ref, alt, vaf, src, n_callers = rec
-            hc = n_callers >= args.min_callers
-            n_hc += hc
-            if vaf is not None:
-                vafs["all"].append(vaf)
-                vaf_src["all"][src] += 1
-                if hc:
-                    vafs["hc"].append(vaf)
-                    vaf_src["hc"][src] += 1
-
-            # The reference sanity checks run on every SNV.
-
-            fchrom = fasta.resolve(chrom)
-            if fchrom is None:
-                no_context += 1
+            stats["rows"] += 1
+            ref = fields[col["REF"]].upper()
+            alt = fields[col["ALT"]].upper()
+            if len(ref) != 1 or len(alt) != 1 or ref not in BASES or alt not in BASES:
+                stats["not_snv"] += 1
                 continue
-            ctx = fasta.fetch(fchrom, pos - 2, pos + 1)
-            if len(ctx) == 3 and ctx[1] != ref:
-                mismatches += 1
+            key = (fields[col["CHR"]], fields[col["START"]], ref, alt)
+            if key in seen:
+                stats["duplicate"] += 1
                 continue
-            ch = channel(ctx, ref, alt)
+            seen.add(key)
+
+            callers = parse_callers(fields[col["CALLED_BY"]], lineno)
+            callers_seen |= callers
+            in_set = {"unfiltered": True,
+                      "filtered": is_filtered(len(callers), fields[col["FLAGS_ALL"]])}
+
+            c5 = fields[col["CONTEXT_5"]].upper()
+            c3 = fields[col["CONTEXT_3"]].upper()
+            if c5 and c5[-1] == ref:
+                stats["context5_ends_with_ref"] += 1
+            ch = channel(c5[-1:] + ref + c3[:1], ref, alt)
             if ch is None:
-                no_context += 1
-                continue
-            counts["all"][ch] += 1
-            if hc:
-                counts["hc"][ch] += 1
-    finally:
-        if fasta:
-            fasta.close()
+                stats["no_context"] += 1
 
-    kept = stats.get("kept", 0)
-    if kept == 0:
-        raise SampleError(f"0 SNVs left after filtering ({dict(stats)})")
-    if mismatches / kept > args.max_ref_mismatch:
+            v = fields[col[args.vaf_column]]
+            try:
+                vaf = None if v in MISSING else float(v)
+            except ValueError:
+                vaf = None
+            if vaf is not None and not 0 <= vaf <= 1:
+                vaf = None
+
+            stats["snvs"] += 1
+            for k in SETS:
+                if not in_set[k]:
+                    continue
+                n_set[k] += 1
+                if ch is not None:
+                    counts[k][ch] += 1
+                if vaf is None:
+                    vaf_missing[k] += 1
+                else:
+                    vafs[k].append(vaf)
+
+    if header is None:
+        raise SampleError("TSV is empty (no header line)")
+    n = stats["snvs"]
+    if n == 0:
+        raise SampleError(f"0 SNVs in TSV ({dict(stats)})")
+    if stats["no_context"] / n > MAX_NO_CONTEXT:
         raise SampleError(
-            f"{mismatches}/{kept} variants have REF different from {ref_path}: "
-            "wrong reference genome? Use --reference with the right FASTA"
+            f"{stats['no_context']}/{n} SNVs have no usable trinucleotide context "
+            "in CONTEXT_5/CONTEXT_3 (empty or not A/C/G/T)"
         )
-    if no_context / kept > args.max_ref_mismatch:
+    # CONTEXT_5 must hold the bases BEFORE the variant. By chance about 1/4 of
+    # rows end with the REF base; if nearly all do, the column layout changed.
+    if stats["context5_ends_with_ref"] / n > 0.9:
         raise SampleError(
-            f"{no_context}/{kept} variants have no usable trinucleotide context in "
-            f"{ref_path} (contig missing, out of range or N): wrong reference genome?"
+            "CONTEXT_5 seems to include the variant base itself; the TSV layout "
+            "has changed, so the trinucleotide context can't be trusted"
         )
     return {
         "counts": counts,
         "vafs": vafs,
-        "vaf_src": vaf_src,
+        "n": n_set,
+        "vaf_missing": vaf_missing,
         "stats": stats,
-        "n_hc": n_hc,
-        "mismatches": mismatches,
-        "no_context": no_context,
-        "reference": ref_path,
+        "callers_seen": callers_seen,
     }
 
 
@@ -482,19 +382,17 @@ def plot_sbs96(sid, counts, out_base, title, subtitle, dpi, exts):
     ax.set_xticks(list(x))
     ax.set_xticklabels(
         [f"{c[0]}{c[2]}{c[6]}" for c in CHANNELS],
-        rotation=90, fontsize=7, family="monospace",
+        rotation=90, fontsize=7, family="monospace", color="#333333",
     )
-    for lbl, c in zip(ax.get_xticklabels(), CHANNELS):
-        lbl.set_color("#333333")
     ax.tick_params(axis="x", length=0)
     ax.set_ylabel("Number of SBS")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
     ax.set_axisbelow(True)
+    # title has 3 lines; pad leaves room for the coloured class bands
     ax.set_title(f"{sid}: {title}   (n = {total:,} SNVs)\n{subtitle}",
                  loc="left", fontsize=10, pad=48)
-    # (title has 3 lines; pad leaves room for the coloured class bands)
 
     for ext in exts:
         _save(fig, f"{out_base}.{ext}", dpi)
@@ -578,7 +476,7 @@ def vaf_xmax(vafs, setting):
     return min(1.0, max(0.25, math.ceil(q * 20) / 20))
 
 
-def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, args, color):
+def plot_vaf(sid, vafs, out_base, title, subtitle, caption, args, color):
     """Density histogram + KDE + median + labelled peaks. Returns the peak VAFs."""
     import matplotlib.pyplot as plt
     import numpy as np
@@ -633,10 +531,9 @@ def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, args, color):
     ax.set_ylabel("Density")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    src = ", ".join(f"{k} {v:,}" for k, v in vaf_src.most_common())
     cut = f"   |   x-axis cut at {xmax:.2f}: {above:,} SNVs above" if xmax < 1 else ""
     ax.set_title(f"{sid}: {title}   (n = {len(vafs):,})\n{subtitle}\n"
-                 f"VAF from: {src or '-'}{cut}", loc="left", fontsize=8)
+                 f"{caption}{cut}", loc="left", fontsize=8)
 
     for ext in args.exts:
         _save(fig, f"{out_base}.{ext}", args.dpi)
@@ -644,14 +541,14 @@ def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, args, color):
     return peaks_x
 
 
-def write_counts(path, counts_all, counts_hc):
+def write_counts(path, counts):
     d, base = os.path.split(path)
     fd, tmp = tempfile.mkstemp(prefix=f".{base}.", dir=d)
     try:
         with os.fdopen(fd, "w") as fh:
-            fh.write("MutationType\tall_pass\thigh_conf\n")
+            fh.write("MutationType\t" + "\t".join(SETS) + "\n")
             for c in CHANNELS:
-                fh.write(f"{c}\t{counts_all.get(c, 0)}\t{counts_hc.get(c, 0)}\n")
+                fh.write(c + "".join(f"\t{counts[k].get(c, 0)}" for k in SETS) + "\n")
         os.chmod(tmp, _umask_mode())
         os.replace(tmp, path)
     finally:
@@ -670,51 +567,52 @@ def run_one(sid, args):
     if os.path.dirname(os.path.realpath(sample_dir)) != os.path.realpath(args.outdir):
         raise SampleError(f"refusing to write outside {args.outdir}")
 
-    outputs = [os.path.join(sample_dir, f"{sid}.{k}.{e}")
-               for k in ("sbs96_all_pass", "sbs96_high_conf",
-                         "vaf_all_pass", "vaf_high_conf")
-               for e in args.exts]
+    outputs = [os.path.join(sample_dir, f"{sid}.{kind}_{k}.{e}")
+               for kind in ("sbs96", "vaf") for k in SETS for e in args.exts]
     if not args.overwrite and all(os.path.exists(p) for p in outputs):
         return "SKIPPED", "", "outputs exist (use --overwrite to redo)"
 
     analysis = find_analysis(sid, args.app_name, args.app_version, args.pick_latest)
-    vcf = find_vcf(sid, analysis["storage_url"], flagged=not args.unflagged)
-    log(f"  {sid}: analysis pk {analysis['pk']} -> {vcf}")
+    tsv = find_tsv(sid, analysis["storage_url"])
+    log(f"  {sid}: analysis pk {analysis['pk']} -> {tsv}")
     if args.dry_run:
-        return "DRY_RUN", vcf, f"analysis pk {analysis['pk']}"
+        return "DRY_RUN", tsv, f"analysis pk {analysis['pk']}"
 
-    res = process_vcf(vcf, args.reference, args)
+    res = process_tsv(tsv, args)
 
     os.makedirs(sample_dir, exist_ok=True)
-    base = "PASS" if not args.include_non_pass else "any FILTER"
-    hc_filt = f"{base}, called by >= {args.min_callers} of caveman/mutect/strelka"
-    name = os.path.basename(vcf)
-    all_title = "all PASS SNVs" if not args.include_non_pass else "all SNVs"
-    all_filt = f"{base}, any caller"
-    plot_sbs96(sid, res["counts"]["all"],
-               os.path.join(sample_dir, f"{sid}.sbs96_all_pass"),
-               all_title, f"{name}\n{all_filt}", args.dpi, args.exts)
-    plot_sbs96(sid, res["counts"]["hc"],
-               os.path.join(sample_dir, f"{sid}.sbs96_high_conf"),
-               "high-confidence SNVs", f"{name}\n{hc_filt}", args.dpi, args.exts)
-    peaks_all = plot_vaf(sid, res["vafs"]["all"], res["vaf_src"]["all"],
-                         os.path.join(sample_dir, f"{sid}.vaf_all_pass"),
-                         all_title, f"{name}\n{all_filt}", args, "#4C72B0")
-    peaks_hc = plot_vaf(sid, res["vafs"]["hc"], res["vaf_src"]["hc"],
-                        os.path.join(sample_dir, f"{sid}.vaf_high_conf"),
-                        "high-confidence SNVs", f"{name}\n{hc_filt}", args, "#2A7F62")
-    write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"),
-                 res["counts"]["all"], res["counts"]["hc"])
+    name = os.path.basename(tsv)
+    absent = [c for c in CALLER_CODES.values() if c not in res["callers_seen"]]
+    note = f"  [no {'/'.join(absent)} calls in this file]" if absent else ""
+    labels = {
+        "unfiltered": ("unfiltered SNVs", f"{name}\nall SNVs in the TSV"),
+        "filtered": ("filtered SNVs", f"{name}\n{FILTER_RULE}{note}"),
+    }
+    colors = {"unfiltered": "#4C72B0", "filtered": "#2A7F62"}
+    peaks = {}
+    for k in SETS:
+        title, subtitle = labels[k]
+        plot_sbs96(sid, res["counts"][k], os.path.join(sample_dir, f"{sid}.sbs96_{k}"),
+                   title, subtitle, args.dpi, args.exts)
+        miss = res["vaf_missing"][k]
+        caption = f"VAF: {args.vaf_column}" + (
+            f" ({miss:,} SNVs without a VAF left out)" if miss else "")
+        peaks[k] = plot_vaf(sid, res["vafs"][k], os.path.join(sample_dir, f"{sid}.vaf_{k}"),
+                            title, subtitle, caption, args, colors[k])
+    write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"), res["counts"])
 
     st = res["stats"]
-    msg = (f"records={st.get('records', 0)} pass_snvs={st.get('kept', 0)} "
-           f"high_conf={res['n_hc']} "
-           f"sbs96_all={sum(res['counts']['all'].values())} "
-           f"sbs96_hc={sum(res['counts']['hc'].values())} "
-           f"ref_mismatch={res['mismatches']} no_context={res['no_context']} "
-           f"vaf_peaks_all={','.join(map(str, peaks_all)) or '-'} "
-           f"vaf_peaks_hc={','.join(map(str, peaks_hc)) or '-'}")
-    return "OK", vcf, msg
+    msg = (f"rows={st['rows']} snvs={st['snvs']} "
+           f"unfiltered={res['n']['unfiltered']} filtered={res['n']['filtered']} "
+           f"no_context={st['no_context']} not_snv={st['not_snv']} "
+           f"duplicates={st['duplicate']} "
+           f"vaf_missing={res['vaf_missing']['unfiltered']} "
+           f"callers={','.join(sorted(res['callers_seen'])) or '-'} "
+           f"vaf_peaks_unfiltered={','.join(map(str, peaks['unfiltered'])) or '-'} "
+           f"vaf_peaks_filtered={','.join(map(str, peaks['filtered'])) or '-'}")
+    if absent:
+        msg += f" WARNING=no_{'_'.join(absent)}_calls"
+    return "OK", tsv, msg
 
 
 def _xmax_arg(value):
@@ -757,29 +655,12 @@ def parse_args(argv=None):
     p.add_argument("outdir",
                    help="output folder; created if missing, one sub-folder per id")
 
-    g = p.add_argument_group("input file")
-    g.add_argument("--unflagged", action="store_true",
-                   help="read merged/*.snvs.pass.vcf.gz (before CaVEMan flagging) "
-                        "instead of the default merged/*.snvs.pass.flagged.vcf.gz. "
-                        "The unflagged file still contains artifacts that flagging "
-                        "removes, so only use this on purpose")
-
-    g = p.add_argument_group("variant selection")
-    g.add_argument("--min-callers", type=int, default=2, choices=(2, 3),
-                   help="'high confidence' = FILTER is PASS and PASSED_<caller> is set "
-                        "by at least this many of caveman/mutect/strelka. Used for the "
-                        "high-confidence SBS96 and VAF plots")
-    g.add_argument("--include-non-pass", action="store_true",
-                   help="also keep records whose FILTER column is not PASS, in both "
-                        "the 'all' and the high-confidence sets")
-
     g = p.add_argument_group("VAF")
-    g.add_argument("--vaf-caller", default="strelka", choices=CALLERS,
-                   help="caller whose tumour VAF is tried first. strelka: tier-1 "
-                        "alt/(ref+alt) counts; mutect: FORMAT/AF; caveman: FORMAT/PM")
-    g.add_argument("--vaf-no-fallback", action="store_true",
-                   help="only use --vaf-caller; variants it has no VAF for are left "
-                        "out of the VAF plots (still counted in the SBS96 plots)")
+    g.add_argument("--vaf-column", default="TARGET_VAF_MEAN",
+                   help="TSV column with the tumour VAF, e.g. TARGET_VAF_MEAN (mean "
+                        "of the callers) or strelka_TARGET_VAF / mutect_TARGET_VAF / "
+                        "caveman_TARGET_VAF. SNVs with an empty value are left out of "
+                        "the VAF plots (still counted in the SBS96 plots)")
     g.add_argument("--vaf-bins", type=int, default=50,
                    help="number of histogram bins between 0 and the x-axis limit, "
                         "drawn behind the density curve")
@@ -809,23 +690,14 @@ def parse_args(argv=None):
                    help="if several SUCCEEDED analyses match an id, use the one with "
                         "the highest pk instead of failing that id")
 
-    g = p.add_argument_group("reference genome")
-    g.add_argument("--reference", default=None,
-                   help="indexed FASTA (needs a .fai next to it) used for the "
-                        "trinucleotide context. None = the ##reference= path in the "
-                        "VCF header, which must then be an absolute path")
-    g.add_argument("--max-ref-mismatch", type=float, default=0.01,
-                   help="fail an id if more than this fraction of variants have a REF "
-                        "base that disagrees with the FASTA, or no context in it "
-                        "(protects against using the wrong genome build)")
-
     g = p.add_argument_group("run control")
     g.add_argument("--overwrite", action="store_true",
                    help="redo ids whose plots already exist in the chosen --format "
                         "(by default they are SKIPPED)")
     g.add_argument("--dry-run", action="store_true",
-                   help="only look up the analyses and VCFs; writes nothing except "
+                   help="only look up the analyses and TSVs; writes nothing except "
                         "summary.tsv")
+
     g = p.add_argument_group("output format")
     g.add_argument("--format", default="png", choices=("png", "pdf", "both"),
                    help="file type of the plots: png, pdf, or both")
@@ -855,19 +727,19 @@ def main(argv=None):
     for i, sid in enumerate(ids, 1):
         log(f"[{i}/{len(ids)}] {sid}")
         try:
-            status, vcf, msg = run_one(sid, args)
+            status, path, msg = run_one(sid, args)
         except SampleError as e:
-            status, vcf, msg = "FAILED", "", str(e)
+            status, path, msg = "FAILED", "", str(e)
         except Exception as e:  # never let one id kill the batch
-            status, vcf, msg = "FAILED", "", f"{type(e).__name__}: {e}"
+            status, path, msg = "FAILED", "", f"{type(e).__name__}: {e}"
             traceback.print_exc()
         log(f"  {sid}: {status} {msg}")
-        rows.append((sid, status, vcf, msg))
+        rows.append((sid, status, path, msg))
 
     summary = os.path.join(args.outdir, "summary.tsv")
     fd, tmp = tempfile.mkstemp(prefix=".summary.", dir=args.outdir)
     with os.fdopen(fd, "w") as fh:
-        fh.write("system_id\tstatus\tvcf\tdetails\n")
+        fh.write("system_id\tstatus\tinput_tsv\tdetails\n")
         for r in rows:
             fh.write("\t".join(str(x).replace("\t", " ") for x in r) + "\n")
     os.chmod(tmp, _umask_mode())
