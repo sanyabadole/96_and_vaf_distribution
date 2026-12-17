@@ -6,7 +6,9 @@ ANNOT_SNVS results.
 For each system id in the input file:
   1. Ask the Isabl API for the ANNOT_SNVS analysis whose target is that id
      (read-only GET requests; nothing in Isabl is modified).
-  2. Find <storage_url>/merged/<id>_vs_<normal>.snvs.pass.vcf.gz
+  2. Find <storage_url>/merged/<id>_vs_<normal>.snvs.pass.flagged.vcf.gz
+     (the merged SNVs after CaVEMan flagging; --unflagged uses
+     .snvs.pass.vcf.gz instead)
   3. Write into <outdir>/<id>/:
        <id>.sbs96.pdf / .png           96-channel trinucleotide spectrum
                                        (high-confidence SNVs)
@@ -30,9 +32,14 @@ Safety:
     misleading plot.
   * One bad id never stops the others; exit code is 1 if any id failed.
 
-Usage:
-  python isabl_snv_plots.py ids.txt out_dir
-  python isabl_snv_plots.py ids.txt out_dir --dry-run      # only resolve paths
+Examples:
+  # check the Isabl lookup first (writes only summary.tsv)
+  python isabl_snv_plots.py ids.txt out_dir --dry-run
+  # make the plots
+  python isabl_snv_plots.py ids.txt out_dir \\
+      --reference /path/to/GRCh37d5/genome/gr37.fasta
+  # redo ids that already have plots
+  python isabl_snv_plots.py ids.txt out_dir --reference ... --overwrite
 """
 
 import argparse
@@ -151,18 +158,27 @@ def find_analysis(sid, app_name, app_version, pick_latest):
     return succeeded[-1]
 
 
-def find_vcf(sid, storage_url):
+def find_vcf(sid, storage_url, flagged=True):
+    """Return merged/<sid>_vs_<normal>.snvs.pass[.flagged].vcf.gz.
+
+    With flagged=True a missing flagged file is an error: we never fall back
+    to the unflagged file silently, so a batch never mixes the two.
+    """
     merged = os.path.join(storage_url, "merged")
     if not os.path.isdir(merged):
         raise SampleError(f"merged directory not found: {merged}")
+    suffix = ".snvs.pass.flagged.vcf.gz" if flagged else ".snvs.pass.vcf.gz"
+    sid_glob = glob.escape(sid)
     hits = sorted(
-        set(glob.glob(os.path.join(merged, f"{glob.escape(sid)}_vs_*.snvs.pass.vcf.gz")))
-        | set(glob.glob(os.path.join(merged, f"{glob.escape(sid)}.snvs.pass.vcf.gz")))
+        set(glob.glob(os.path.join(merged, f"{sid_glob}_vs_*{suffix}")))
+        | set(glob.glob(os.path.join(merged, f"{sid_glob}{suffix}")))
     )
     if not hits:
-        raise SampleError(f"no {sid}*.snvs.pass.vcf.gz in {merged}")
+        hint = (" (CaVEMan flagging may not have run for this analysis; use "
+                "--unflagged to read the unflagged file on purpose)") if flagged else ""
+        raise SampleError(f"no {sid}*{suffix} in {merged}{hint}")
     if len(hits) > 1:
-        raise SampleError(f"several pass VCFs in {merged}: {hits}")
+        raise SampleError(f"several {suffix} files in {merged}: {hits}")
     return hits[0]
 
 
@@ -565,7 +581,7 @@ def run_one(sid, args):
         return "SKIPPED", "", "outputs exist (use --overwrite to redo)"
 
     analysis = find_analysis(sid, args.app_name, args.app_version, args.pick_latest)
-    vcf = find_vcf(sid, analysis["storage_url"])
+    vcf = find_vcf(sid, analysis["storage_url"], flagged=not args.unflagged)
     log(f"  {sid}: analysis pk {analysis['pk']} -> {vcf}")
     if args.dry_run:
         return "DRY_RUN", vcf, f"analysis pk {analysis['pk']}"
@@ -595,43 +611,78 @@ def run_one(sid, args):
     return "OK", vcf, msg
 
 
+class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter,
+                     argparse.RawDescriptionHelpFormatter):
+    """Show defaults and keep the line breaks of the description."""
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
-        description=__doc__.split("\n\n")[0],
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description=__doc__,
+        formatter_class=_HelpFormatter,
     )
-    p.add_argument("ids_file", help="text file, one Isabl system id (tumour target) per line")
-    p.add_argument("outdir", help="output folder (created if missing)")
+    p.add_argument("ids_file",
+                   help="text file with one Isabl system id (the tumour target of "
+                        "ANNOT_SNVS) per line; blank lines and '#' comments are ignored")
+    p.add_argument("outdir",
+                   help="output folder; created if missing, one sub-folder per id")
+
+    g = p.add_argument_group("input file")
+    g.add_argument("--unflagged", action="store_true",
+                   help="read merged/*.snvs.pass.vcf.gz (before CaVEMan flagging) "
+                        "instead of the default merged/*.snvs.pass.flagged.vcf.gz. "
+                        "The unflagged file still contains artifacts that flagging "
+                        "removes, so only use this on purpose")
 
     g = p.add_argument_group("variant selection")
     g.add_argument("--min-callers", type=int, default=2, choices=(2, 3),
-                   help="high-confidence = PASSED_<caller> from at least this many "
-                        "callers (used for the SBS96 and the high-confidence VAF plot)")
+                   help="'high confidence' = FILTER is PASS and PASSED_<caller> is set "
+                        "by at least this many of caveman/mutect/strelka. Used for the "
+                        "SBS96 plot and the high-confidence VAF plot")
     g.add_argument("--include-non-pass", action="store_true",
-                   help="also keep records whose FILTER column is not PASS")
+                   help="also keep records whose FILTER column is not PASS, in both "
+                        "the 'all' and the high-confidence sets")
 
     g = p.add_argument_group("VAF")
     g.add_argument("--vaf-caller", default="strelka", choices=CALLERS,
-                   help="caller whose tumour VAF is used first")
+                   help="caller whose tumour VAF is tried first. strelka: tier-1 "
+                        "alt/(ref+alt) counts; mutect: FORMAT/AF; caveman: FORMAT/PM")
     g.add_argument("--vaf-no-fallback", action="store_true",
-                   help="don't fall back to the other callers when --vaf-caller has no value")
-    g.add_argument("--vaf-bins", type=int, default=50)
+                   help="only use --vaf-caller; variants it has no VAF for are left "
+                        "out of the VAF plots (still counted in the SBS96)")
+    g.add_argument("--vaf-bins", type=int, default=50,
+                   help="number of histogram bins between VAF 0 and 1 drawn behind "
+                        "the density curve")
 
-    g = p.add_argument_group("Isabl lookup")
-    g.add_argument("--app-name", default="ANNOT_SNVS")
-    g.add_argument("--app-version", default=None, help="e.g. 3.0.0 (default: any)")
+    g = p.add_argument_group("Isabl lookup (read-only)")
+    g.add_argument("--app-name", default="ANNOT_SNVS",
+                   help="Isabl application name to look for")
+    g.add_argument("--app-version", default=None,
+                   help="only use analyses of this application version, e.g. 3.0.0; "
+                        "None = any version")
     g.add_argument("--pick-latest", action="store_true",
-                   help="if several SUCCEEDED analyses match, use the highest pk")
+                   help="if several SUCCEEDED analyses match an id, use the one with "
+                        "the highest pk instead of failing that id")
 
-    g = p.add_argument_group("other")
+    g = p.add_argument_group("reference genome")
     g.add_argument("--reference", default=None,
-                   help="indexed FASTA (default: ##reference= from the VCF header)")
+                   help="indexed FASTA (needs a .fai next to it) used for the "
+                        "trinucleotide context. None = the ##reference= path in the "
+                        "VCF header, which must then be an absolute path")
     g.add_argument("--max-ref-mismatch", type=float, default=0.01,
-                   help="fail the id if more than this fraction of REF bases disagree with the FASTA")
-    g.add_argument("--overwrite", action="store_true", help="redo ids whose outputs exist")
+                   help="fail an id if more than this fraction of variants have a REF "
+                        "base that disagrees with the FASTA, or no context in it "
+                        "(protects against using the wrong genome build)")
+
+    g = p.add_argument_group("run control")
+    g.add_argument("--overwrite", action="store_true",
+                   help="redo ids whose plots already exist (by default they are "
+                        "SKIPPED)")
     g.add_argument("--dry-run", action="store_true",
-                   help="only find the VCFs; write nothing except summary.tsv")
-    g.add_argument("--dpi", type=int, default=200)
+                   help="only look up the analyses and VCFs; writes nothing except "
+                        "summary.tsv")
+    g.add_argument("--dpi", type=int, default=200,
+                   help="resolution of the PNG files")
     return p.parse_args(argv)
 
 
