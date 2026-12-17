@@ -14,14 +14,16 @@ For each system id in the input file:
      Any other status (FAILED, STARTED, ...) makes no report; the reason is
      written to battenberg_summary.tsv.
   3. Read the stats:
-       purity, ploidy, psi    <id>_purity_ploidy.txt (3.0.0), else the
+       tumour, normal         from Isabl
+       purity, ploidy         <id>_purity_ploidy.txt (3.0.0), else the
                               FRAC_GENOME row of *_rho_and_psi.txt (1.4.0)
        segment stats          <id>_subclones.txt: segments, fraction of the
-                              genome altered (FGA), whole-genome doubling,
-                              ploidy from the segments, subclonal fraction
-  4. Collect the plots: genome-wide copy number, Battenberg profiles, the
-     distance plot, the tumour and germline raw data, and one plot per
-     chromosome. A plot that isn't there is listed as missing in the report.
+                              genome altered (FGA), fraction with LOH,
+                              whole-genome doubling
+  4. Plots: one genome-wide copy-number plot drawn from <id>_subclones.txt
+     (all chromosomes on one axis, subclonal segments shaded), then
+     Battenberg's distance plot and tumour and germline raw-data plots. A
+     plot that isn't there is shown as "not found".
   5. Write into <outdir>/<id>/:
        <id>.battenberg_final.html / .pdf          (or battenberg_intermediate)
      (both formats by default; --format html or --format pdf for one)
@@ -66,18 +68,24 @@ from isabl_snv_plots import SampleError, _umask_mode, log, read_ids
 # --------------------------------------------------------------------------- #
 
 REPORT_KIND = {"SUCCEEDED": "final", "IN_PROGRESS": "intermediate"}
-CHROMOSOMES = [str(c) for c in range(1, 23)] + ["X", "Y"]
 GENOME_LENGTH = 3.2e9    # same estimate as the isabl_apps FGA table
 NA = ("", "NA", "NaN", "nan", ".")
+GENOMEWIDE_TITLE = "Genome-wide copy number (from subclones.txt)"
+
+# GRCh37 chromosome lengths, used to lay the chromosomes end to end in the
+# genome-wide plot. A chromosome not listed uses its last segment end.
+GRCH37 = {
+    "1": 249250621, "2": 243199373, "3": 198022430, "4": 191154276,
+    "5": 180915260, "6": 171115067, "7": 159138663, "8": 146364022,
+    "9": 141213431, "10": 135534747, "11": 135006516, "12": 133851895,
+    "13": 115169878, "14": 107349540, "15": 102531392, "16": 90354753,
+    "17": 81195210, "18": 78077248, "19": 59128983, "20": 63025520,
+    "21": 48129895, "22": 51304566, "X": 155270560, "Y": 59373566,
+}
 
 # (title, list of glob patterns tried in order; {sid} is the tumour id).
 # The first pattern that matches wins. 3.0.0 names come first, then 1.4.0.
-MAIN_PLOTS = [
-    ("Genome-wide copy number", ["{sid}_genomewide_cn.png", "*_genomewide_cn.png"]),
-    ("Battenberg profile: subclones", ["{sid}_BattenbergProfile_subclones.png",
-                                       "*_BattenbergProfile_subclones.png"]),
-    ("Battenberg profile: average", ["{sid}_BattenbergProfile_average.png",
-                                     "*_BattenbergProfile_average.png"]),
+PNG_PLOTS = [
     ("Distance (purity/ploidy fit)", ["{sid}_distance.png", "{sid}_*distance.png"]),
     ("Tumour raw data", ["*.tumour.png", "*_Tumor*.png"]),
     ("Germline raw data", ["*.germline.png", "*_Germline*.png"]),
@@ -174,7 +182,9 @@ def subclone_stats(path):
 
     Segments with NA copy number (3.0.0 masks states above its maximum) are
     left out. Sex chromosomes are left out of FGA, WGD and the segment
-    ploidy, so a normal male chrX isn't counted as altered.
+    ploidy, so a normal male chrX isn't counted as altered. Also returns the
+    usable segments, (chr, start, end, major, minor, frac1_A), for the
+    genome-wide plot.
     """
     with open(path) as fh:
         rows = list(csv.DictReader(fh, delimiter="\t"))
@@ -193,41 +203,106 @@ def subclone_stats(path):
             na += 1
             continue
         frac = _float(r.get("frac1_A", "") or "")
-        segs.append((r["chr"].strip('"'), end - start, maj, mnr,
-                     1.0 if frac is None else frac))
+        chrom = r["chr"].strip('"')
+        chrom = chrom[3:] if chrom.lower().startswith("chr") else chrom
+        segs.append((chrom, start, end, maj, mnr, 1.0 if frac is None else frac))
 
-    auto = [s for s in segs if s[0] not in ("X", "Y", "chrX", "chrY")]
-    auto_len = sum(s[1] for s in auto)
-    stats = {"segments": len(rows), "segments_na": na}
+    auto = [s for s in segs if s[0] not in ("X", "Y")]
+    length = lambda s: s[2] - s[1]
+    auto_len = sum(length(s) for s in auto)
+    stats = {"segments": len(rows), "segments_na": na, "segs": segs}
     if not auto_len:
         return stats
-    ploidy = sum(s[1] * (s[2] + s[3]) for s in auto) / auto_len
-    loh = sum(s[1] for s in auto if s[3] == 0) / GENOME_LENGTH
+    ploidy = sum(length(s) * (s[3] + s[4]) for s in auto) / auto_len
+    loh = sum(length(s) for s in auto if s[4] == 0) / GENOME_LENGTH
     wgd = 2.9 - 2 * loh < ploidy
     normal = 2 if wgd else 1
-    fga = sum(s[1] for s in auto if not (s[2] == normal and s[3] == normal)) / GENOME_LENGTH
-    subclonal = sum(s[1] for s in auto if s[4] < 1) / auto_len
-    stats.update(segment_ploidy=ploidy, loh=loh, wgd=wgd, fga=fga, subclonal=subclonal)
+    fga = sum(length(s) for s in auto
+              if not (s[3] == normal and s[4] == normal)) / GENOME_LENGTH
+    stats.update(loh=loh, wgd=wgd, fga=fga)
     return stats
 
 
+def _chrom_key(c):
+    return (0, int(c)) if c.isdigit() else (1, {"X": 0, "Y": 1}.get(c, 2), c)
+
+
+def plot_genomewide(sid, segs, pp):
+    """One plot of all chromosomes: total and minor copy number per segment
+    (clonal state), subclonal segments shaded. Returns PNG bytes."""
+    import io
+
+    import matplotlib.pyplot as plt
+
+    chroms = sorted({s[0] for s in segs}, key=_chrom_key)
+    ends = {c: max(s[2] for s in segs if s[0] == c) for c in chroms}
+    offset, pos = {}, 0
+    for c in chroms:
+        offset[c] = pos
+        pos += max(GRCH37.get(c, 0), ends[c])
+    top_cn = max([s[3] + s[4] for s in segs] + [4])
+    ymax = min(top_cn, 8) + 0.6
+
+    fig, ax = plt.subplots(figsize=(16, 3.6))
+    for i, c in enumerate(chroms):
+        if i % 2:
+            ax.axvspan(offset[c], offset[c] + max(GRCH37.get(c, 0), ends[c]),
+                       color="#f3f4f6", zorder=0, linewidth=0)
+    clipped = 0
+    for c, start, end, maj, mnr, frac in segs:
+        x0, x1 = offset[c] + start, offset[c] + end
+        if frac < 1:
+            ax.axvspan(x0, x1, ymin=0, ymax=1, color="#f5c26b", alpha=0.35,
+                       zorder=1, linewidth=0)
+        total = maj + mnr
+        if total > ymax - 0.3:
+            clipped += 1
+        ax.hlines(min(total, ymax - 0.3) + 0.06, x0, x1, color="#1f2328",
+                  linewidth=3, zorder=3)
+        ax.hlines(mnr - 0.06, x0, x1, color="#2a7ab0", linewidth=3, zorder=3)
+
+    ax.set_xlim(0, pos)
+    ax.set_ylim(-0.3, ymax)
+    ax.set_yticks(range(0, int(ymax) + 1))
+    ax.set_ylabel("Copy number")
+    ax.set_xticks([offset[c] + max(GRCH37.get(c, 0), ends[c]) / 2 for c in chroms])
+    ax.set_xticklabels(chroms, fontsize=9)
+    ax.tick_params(axis="x", length=0)
+    ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    handles = [
+        plt.Line2D([], [], color="#1f2328", linewidth=3, label="total CN"),
+        plt.Line2D([], [], color="#2a7ab0", linewidth=3, label="minor CN"),
+        plt.Rectangle((0, 0), 1, 1, color="#f5c26b", alpha=0.35, label="subclonal"),
+    ]
+    ax.legend(handles=handles, frameon=False, fontsize=9, ncol=3,
+              loc="upper right", bbox_to_anchor=(1, 1.16))
+    pp = pp or {}
+    note = f"   ({clipped} segments above {int(ymax - 0.3)} drawn at the top)" if clipped else ""
+    ax.set_title(f"{sid}: clonal copy number   purity {_fmt(pp.get('purity'), 2)}, "
+                 f"ploidy {_fmt(pp.get('ploidy'), 2)}{note}", loc="left", fontsize=10)
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
+    plt.close(fig)
+    return buf.getvalue()
+
+
 def collect(directory, sid):
-    """Stats and plot paths found in `directory`."""
+    """Stats and plots for `directory`.
+
+    plots: (title, source) where source is PNG bytes (the genome-wide plot
+    drawn here), a path (Battenberg's own PNGs), or None if not found.
+    """
     pp = read_purity_ploidy(directory, sid)
     sub = first_match(directory, ["{sid}_subclones.txt"], sid)
-    main = [(title, first_match(directory, pats, sid)) for title, pats in MAIN_PLOTS]
-    chroms = [(f"chr{c}", first_match(directory, [f"{{sid}}_subclones_chr{c}.png",
-                                                   f"*_subclones_chr{c}.png"], sid))
-              for c in CHROMOSOMES]
-    # Y is never drawn by 3.0.0; don't list it as missing.
-    chroms = [(c, p) for c, p in chroms if p or c != "chrY"]
-    return {
-        "pp": pp,
-        "subclones": sub,
-        "seg": subclone_stats(sub) if sub else None,
-        "main": main,
-        "chroms": chroms,
-    }
+    seg = subclone_stats(sub) if sub else None
+    genomewide = plot_genomewide(sid, seg["segs"], pp) if seg and seg["segs"] else None
+    plots = [(GENOMEWIDE_TITLE, genomewide)]
+    plots += [(title, first_match(directory, pats, sid)) for title, pats in PNG_PLOTS]
+    return {"pp": pp, "subclones": sub, "seg": seg, "plots": plots}
 
 
 # --------------------------------------------------------------------------- #
@@ -245,43 +320,37 @@ def _fmt(v, digits=3):
     return str(v)
 
 
-def stats_rows(sid, analysis, kind, directory, data, others):
+def stats_rows(sid, analysis, data):
     """(label, value) pairs for the stats table, in display order."""
     pp = data["pp"] or {}
     seg = data["seg"] or {}
-    rows = [
+    segments = "subclones.txt not found"
+    if seg:
+        segments = f"{seg['segments']:,}" + (
+            f" ({seg['segments_na']:,} with NA copy number, left out)"
+            if seg["segments_na"] else "")
+    return [
         ("Tumour", sid),
         ("Normal", ",".join(r["system_id"] for r in analysis.get("references") or []) or "-"),
-        ("Report", f"battenberg {kind}"),
-        ("Analysis", f"pk {analysis['pk']}, {analysis['application']['name']} "
-                     f"v{analysis['application']['version']}, {analysis['status']}"),
-        ("Files read from", directory),
         ("Purity", _fmt(pp.get("purity"))),
         ("Ploidy", _fmt(pp.get("ploidy"))),
-        ("Psi", _fmt(pp.get("psi"))),
+        ("Segments", segments),
+        ("Fraction of genome altered (FGA)", _fmt(seg.get("fga"))),
+        ("Fraction of genome with LOH", _fmt(seg.get("loh"))),
+        ("Whole-genome doubling", _fmt(seg.get("wgd"))),
     ]
-    if "distance" in pp:
-        rows.append(("Distance", _fmt(pp.get("distance"))))
-    rows.append(("Purity/ploidy from",
-                 os.path.basename(pp["source"]) if pp else "not found"))
-    if seg:
-        rows += [
-            ("Segments", f"{seg['segments']:,}"
-             + (f" ({seg['segments_na']:,} with NA copy number, left out)"
-                if seg["segments_na"] else "")),
-            ("Ploidy from segments (autosomes)", _fmt(seg.get("segment_ploidy"))),
-            ("Fraction of genome altered (FGA)", _fmt(seg.get("fga"))),
-            ("Fraction of genome with LOH (minor CN 0)", _fmt(seg.get("loh"))),
-            ("Whole-genome doubling", _fmt(seg.get("wgd"))),
-            ("Fraction of autosomes subclonal", _fmt(seg.get("subclonal"))),
-        ]
-    else:
-        rows.append(("Segments", "subclones.txt not found"))
-    if len(others) > 1:
-        rows.append(("Other analyses (not used)",
-                     "; ".join(describe(a) for a in others if a is not analysis)))
-    rows.append(("Generated", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
-    return rows
+
+
+def footer(analysis, directory, others):
+    """One line saying where the numbers came from."""
+    a = analysis
+    text = (f"{a['application']['name']} v{a['application']['version']}, analysis "
+            f"pk {a['pk']} ({a['status']}), files from {directory}. "
+            f"Generated {datetime.datetime.now():%Y-%m-%d %H:%M}.")
+    rest = [describe(o) for o in others if o is not analysis]
+    if rest:
+        text += " Not used: " + "; ".join(rest) + "."
+    return text
 
 
 NOTES = {
@@ -291,10 +360,10 @@ NOTES = {
                     "latest attempt in tmpBattenberg/. The fit may still be "
                     "refitted or forced before finalise.",
 }
-STATS_NOTE = ("FGA, LOH, whole-genome doubling and the segment ploidy are computed "
-              "from the clonal state (nMaj1_A, nMin1_A) of the autosomal segments, "
-              "as in the isabl_apps fraction_genome_altered table (genome length "
-              "3.2e9). A segment is subclonal when frac1_A < 1.")
+STATS_NOTE = ("FGA, LOH and whole-genome doubling use the clonal state (nMaj1_A, "
+              "nMin1_A) of the autosomal segments, as in the isabl_apps "
+              "fraction_genome_altered table (genome length 3.2e9). LOH = minor "
+              "copy number 0.")
 
 
 # --------------------------------------------------------------------------- #
@@ -333,14 +402,22 @@ grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:12px}
 """
 
 
-def _img_tag(path):
-    with open(path, "rb") as fh:
-        data = base64.b64encode(fh.read()).decode("ascii")
-    return (f'<img src="data:image/png;base64,{data}" alt="{html.escape(os.path.basename(path))}">'
-            f'<div class="path">{html.escape(os.path.basename(path))}</div>')
+def _png_bytes(source):
+    """PNG bytes of a plot source: bytes as they are, or a file path."""
+    if isinstance(source, bytes):
+        return source
+    with open(source, "rb") as fh:
+        return fh.read()
 
 
-def write_html(path, sid, kind, rows, data):
+def _img_tag(source, title):
+    data = base64.b64encode(_png_bytes(source)).decode("ascii")
+    label = os.path.basename(source) if isinstance(source, str) else ""
+    return (f'<img src="data:image/png;base64,{data}" alt="{html.escape(title)}">'
+            + (f'<div class="path">{html.escape(label)}</div>' if label else ""))
+
+
+def write_html(path, sid, kind, rows, data, foot):
     e = html.escape
     out = [
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
@@ -353,17 +430,11 @@ def write_html(path, sid, kind, rows, data):
     out += [f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in rows]
     out.append(f"</table><p class='note'>{e(STATS_NOTE)}</p>")
 
-    out.append("<h2>Main plots</h2>")
-    for title, p in data["main"]:
+    out.append("<h2>Plots</h2>")
+    for title, src in data["plots"]:
         out.append(f"<h3>{e(title)}</h3>")
-        out.append(_img_tag(p) if p else "<div class='missing'>not found</div>")
-
-    out.append("<h2>Per-chromosome plots</h2><div class='grid'>")
-    for title, p in data["chroms"]:
-        out.append(f"<div><h3>{e(title)}</h3>"
-                   + (_img_tag(p) if p else "<div class='missing'>not found</div>")
-                   + "</div>")
-    out.append("</div></body></html>\n")
+        out.append(_img_tag(src, title) if src else "<div class='missing'>not found</div>")
+    out.append(f"<p class='note path'>{e(foot)}</p></body></html>\n")
 
     def write(tmp):
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -371,58 +442,61 @@ def write_html(path, sid, kind, rows, data):
     _atomic_write(path, write)
 
 
-def write_pdf(path, sid, kind, rows, data):
+def write_pdf(path, sid, kind, rows, data, foot):
+    """A4 landscape: page 1 stats + genome-wide plot, then 2 plots per page."""
+    import io
     import textwrap
 
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
-    a4 = (8.27, 11.69)
+    a4 = (11.69, 8.27)
     color = {"final": "#1a7f37", "intermediate": "#bf8700"}[kind]
 
-    def stats_page(pdf):
+    def show(ax, title, src):
+        ax.axis("off")
+        ax.set_title(title, fontsize=9, loc="left")
+        if src:
+            ax.imshow(plt.imread(io.BytesIO(_png_bytes(src)), format="png"))
+        else:
+            ax.text(0.5, 0.5, "not found", ha="center", va="center",
+                    color="#cf222e", transform=ax.transAxes)
+
+    def first_page(pdf, plot):
         fig = plt.figure(figsize=a4)
-        fig.text(0.07, 0.95, f"{sid}: Battenberg report", fontsize=16, weight="bold")
-        fig.text(0.07, 0.925, kind.upper(), fontsize=11, weight="bold", color=color)
-        fig.text(0.07, 0.90, "\n".join(textwrap.wrap(NOTES[kind], 95)),
-                 fontsize=8, color="#57606a", va="top")
-        y = 0.85
+        fig.text(0.05, 0.94, f"{sid}: Battenberg report", fontsize=16, weight="bold")
+        fig.text(0.05, 0.91, kind.upper(), fontsize=11, weight="bold", color=color)
+        fig.text(0.05, 0.885, NOTES[kind], fontsize=8, color="#57606a", va="top")
+        y = 0.84
         for k, v in rows:
-            lines = textwrap.wrap(str(v), 62) or ["-"]
-            fig.text(0.07, y, k, fontsize=9, color="#57606a", va="top")
-            fig.text(0.43, y, "\n".join(lines), fontsize=9, va="top",
-                     family="monospace" if k == "Files read from" else None)
-            y -= 0.022 * len(lines) + 0.006
-        fig.text(0.07, y - 0.01, "\n".join(textwrap.wrap(STATS_NOTE, 95)),
-                 fontsize=8, color="#57606a", va="top")
+            fig.text(0.05, y, k, fontsize=10, color="#57606a", va="top")
+            fig.text(0.32, y, str(v), fontsize=10, va="top")
+            y -= 0.032
+        fig.text(0.05, y - 0.005, "\n".join(textwrap.wrap(STATS_NOTE, 150)),
+                 fontsize=7.5, color="#57606a", va="top")
+        show(fig.add_axes((0.04, 0.07, 0.92, 0.42)), *plot)
+        fig.text(0.05, 0.03, "\n".join(textwrap.wrap(foot, 170)),
+                 fontsize=6.5, color="#57606a", va="top")
         pdf.savefig(fig)
         plt.close(fig)
 
-    def image_page(pdf, items, ncols):
-        """items: list of (title, path or None) laid out on one A4 page."""
-        nrows = -(-len(items) // ncols)
-        fig, axes = plt.subplots(nrows, ncols, figsize=a4, squeeze=False)
-        for ax in axes.flat:
+    def plots_page(pdf, items):
+        fig, axes = plt.subplots(1, 2, figsize=a4)
+        for ax in axes:
             ax.axis("off")
-        for ax, (title, p) in zip(axes.flat, items):
-            ax.set_title(title, fontsize=9, loc="left")
-            if p:
-                ax.imshow(plt.imread(p))
-            else:
-                ax.text(0.5, 0.5, "not found", ha="center", va="center",
-                        color="#cf222e", transform=ax.transAxes)
-        fig.suptitle(f"{sid}: Battenberg {kind}", fontsize=10, x=0.07, ha="left")
-        fig.tight_layout(rect=(0, 0, 1, 0.97))
+        for ax, (title, src) in zip(axes, items):
+            show(ax, title, src)
+        fig.suptitle(f"{sid}: Battenberg {kind}", fontsize=10, x=0.05, ha="left")
+        fig.tight_layout(rect=(0, 0, 1, 0.96))
         pdf.savefig(fig)
         plt.close(fig)
 
     def write(tmp):
         with PdfPages(tmp) as pdf:
-            stats_page(pdf)
-            for i in range(0, len(data["main"]), 2):        # 2 big plots per page
-                image_page(pdf, data["main"][i:i + 2], 1)
-            for i in range(0, len(data["chroms"]), 8):      # 8 chromosomes per page
-                image_page(pdf, data["chroms"][i:i + 8], 2)
+            first_page(pdf, data["plots"][0])          # the genome-wide plot
+            rest = data["plots"][1:]
+            for i in range(0, len(rest), 2):
+                plots_page(pdf, rest[i:i + 2])
     _atomic_write(path, write)
 
 
@@ -457,26 +531,28 @@ def run_one(sid, args):
         return "DRY_RUN", directory, f"would write battenberg_{kind}; {describe(analysis)}"
 
     data = collect(directory, sid)
-    found = [p for _, p in data["main"] + data["chroms"] if p]
+    found = [t for t, src in data["plots"] if src]
     if not data["pp"] and not data["subclones"] and not found:
         raise SampleError(f"no Battenberg outputs found in {directory}")
 
     os.makedirs(sample_dir, exist_ok=True)
-    rows = stats_rows(sid, analysis, kind, directory, data, others)
+    rows = stats_rows(sid, analysis, data)
+    foot = footer(analysis, directory, others)
     if "html" in args.exts:
-        write_html(f"{base}.html", sid, kind, rows, data)
+        write_html(f"{base}.html", sid, kind, rows, data, foot)
     if "pdf" in args.exts:
-        write_pdf(f"{base}.pdf", sid, kind, rows, data)
+        write_pdf(f"{base}.pdf", sid, kind, rows, data, foot)
 
     pp, seg = data["pp"] or {}, data["seg"] or {}
-    missing = [t for t, p in data["main"] + data["chroms"] if not p]
+    missing = [t.split(" (")[0].replace(" ", "_").lower()
+               for t, src in data["plots"] if not src]
     msg = (f"report=battenberg_{kind} analysis_pk={analysis['pk']} "
            f"version={analysis['application']['version']} "
            f"purity={_fmt(pp.get('purity'))} ploidy={_fmt(pp.get('ploidy'))} "
-           f"psi={_fmt(pp.get('psi'))} fga={_fmt(seg.get('fga'))} "
-           f"wgd={_fmt(seg.get('wgd'))} plots={len(found)}")
+           f"fga={_fmt(seg.get('fga'))} loh={_fmt(seg.get('loh'))} "
+           f"wgd={_fmt(seg.get('wgd'))}")
     if missing:
-        msg += f" missing_plots={len(missing)}"
+        msg += f" missing_plots={','.join(missing)}"
     if not data["pp"]:
         msg += " WARNING=no_purity_ploidy_file"
     return "OK", directory, msg
@@ -531,9 +607,8 @@ def main(argv=None):
     if not os.access(args.outdir, os.W_OK):
         raise SystemExit(f"ERROR: cannot write to {args.outdir}")
 
-    if "pdf" in args.exts:
-        import matplotlib
-        matplotlib.use("Agg")  # headless (HPC nodes have no display)
+    import matplotlib
+    matplotlib.use("Agg")  # headless (HPC nodes have no display)
 
     log(f"{len(ids)} id(s) -> {args.outdir}")
     rows = []

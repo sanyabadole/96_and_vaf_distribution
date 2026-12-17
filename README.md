@@ -104,16 +104,22 @@ skipped; `--app-version 3.0.0` limits it to one version). The analysis status na
 
 Each report has these sections:
 
-- **Stats:** purity, ploidy and psi from `<id>_purity_ploidy.txt` (3.0.0), or from the `FRAC_GENOME`
-  row of `*_rho_and_psi.txt` (1.4.0). From `<id>_subclones.txt` it computes the number of segments,
-  the ploidy from the segments, the fraction of the genome altered (FGA), the fraction with LOH,
-  whole-genome doubling, and the subclonal fraction. FGA and WGD use the same definition as the
-  `isabl_apps` `fraction_genome_altered` table: autosomes only, clonal state, genome length 3.2e9.
-- **Main plots:** genome-wide copy number, the Battenberg profiles, the distance plot, and the
-  tumour and germline raw data.
-- **Per-chromosome plots:** `*_subclones_chr1.png` to `chrX`.
+- **Stats:** tumour, normal, purity, ploidy, number of segments, fraction of the genome altered
+  (FGA), fraction of the genome with LOH, and whole-genome doubling. Purity and ploidy come from
+  `<id>_purity_ploidy.txt` (3.0.0) or the `FRAC_GENOME` row of `*_rho_and_psi.txt` (1.4.0). The
+  rest come from `<id>_subclones.txt`, using the same definition as the `isabl_apps`
+  `fraction_genome_altered` table: autosomes only, clonal state, genome length 3.2e9, LOH = minor
+  copy number 0.
+- **Genome-wide copy number:** one plot that the script draws from `<id>_subclones.txt`. All
+  chromosomes sit side by side, with total and minor copy number per segment and subclonal segments
+  shaded. It replaces Battenberg's 23 per-chromosome plots. It needs only `subclones.txt`, so final
+  1.4.0 reports get it too, although they have no per-chromosome PNGs.
+- **Battenberg's plots:** the distance plot (purity/ploidy fit), and the tumour and germline raw
+  data.
+- **Footer:** the analysis pk, its version and status, the folder the files came from, and any
+  other Battenberg analyses that weren't used.
 
-A plot that can't be found is shown as "not found" and counted in the summary's `missing_plots`.
+A plot that can't be found is shown as "not found" and listed in the summary's `missing_plots`.
 The HTML report is a single file with the plots embedded. Use `--format html` or `--format pdf`
 to write only one of the two formats.
 
