@@ -82,6 +82,51 @@ One row per id with the status, the input TSV and these details:
 - `vaf_peaks_unfiltered`, `vaf_peaks_filtered`: the labelled peak VAFs.
 - a `WARNING` when a caller is missing.
 
+## Battenberg report
+
+`isabl_battenberg_report.py` makes one Battenberg report per tumour id, with the purity, the ploidy,
+copy-number stats and the plots. It takes the same ids file and can write into the same output folder.
+
+```bash
+python isabl_battenberg_report.py ids.txt my_plots --dry-run   # check the lookup
+python isabl_battenberg_report.py ids.txt my_plots             # make the reports
+python isabl_battenberg_report.py ids.txt my_plots --overwrite # refresh existing reports
+```
+
+For each id, the script takes the newest `BATTENBERG` analysis of any version (REJECTED ones are
+skipped; `--app-version 3.0.0` limits it to one version). The analysis status names the report:
+
+| status | report | files read from |
+| --- | --- | --- |
+| `SUCCEEDED` | `<id>/<id>.battenberg_final.{html,pdf}` | `<analysis dir>/`, the accepted solution |
+| `IN_PROGRESS` | `<id>/<id>.battenberg_intermediate.{html,pdf}` | `<analysis dir>/tmpBattenberg/`, the latest attempt |
+| anything else | none; the status is written to `battenberg_summary.tsv` | |
+
+Each report has these sections:
+
+- **Stats:** tumour, normal, purity, ploidy, number of segments, fraction of the genome altered
+  (FGA), fraction of the genome with LOH, and whole-genome doubling. Purity and ploidy come from
+  `<id>_purity_ploidy.txt` (3.0.0) or the `FRAC_GENOME` row of `*_rho_and_psi.txt` (1.4.0). The
+  rest come from `<id>_subclones.txt`, using the same definition as the `isabl_apps`
+  `fraction_genome_altered` table: autosomes only, clonal state, genome length 3.2e9, LOH = minor
+  copy number 0.
+- **Genome-wide copy number:** one plot that the script draws from `<id>_subclones.txt`. All
+  chromosomes sit side by side, with total and minor copy number per segment and subclonal segments
+  shaded. It replaces Battenberg's 23 per-chromosome plots. It needs only `subclones.txt`, so final
+  1.4.0 reports get it too, although they have no per-chromosome PNGs.
+- **Battenberg's plots:** the distance plot (purity/ploidy fit), and the tumour and germline raw
+  data.
+- **Footer:** the analysis pk, its version and status, the folder the files came from, and any
+  other Battenberg analyses that weren't used.
+
+A plot that can't be found is shown as "not found" and listed in the summary's `missing_plots`.
+The HTML report is a single file with the plots embedded. Use `--format html` or `--format pdf`
+to write only one of the two formats.
+
+An intermediate report isn't rebuilt by itself after a refit or a force. Rerun with
+`--overwrite`. When the analysis finishes, the next run writes the final report. The old
+intermediate file stays in the folder.
+
 ## Requirements
 
 - Python ≥ 3.7
