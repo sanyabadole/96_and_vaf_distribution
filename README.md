@@ -165,8 +165,15 @@ Outputs:
     └── <id>.tf_estimates.html / .pdf
 ```
 
-Each report has an estimates table (tool, status, purity, ploidy, details), then the plots. The
-PDF has 2 A4 landscape pages: the table with the Battenberg and ACE plots, then the PURPLE plots.
+Each report has an estimates table (tool, status, purity, ploidy, PURPLE purity and ploidy range,
+notes). A PURPLE fit status other than `NORMAL` (e.g. `NO_TUMOR`) is shown in red. Under the
+table, a comparison strip puts each tool's purity and ploidy on a shared axis. Each dot is coloured
+by status, and a bar shows the PURPLE range, so disagreement between the tools stands out. Each
+plot's title gives that tool's estimate. The PDF has 2 A4 landscape pages:
+
+1. the table, the comparison strip, and the ACE best fits at full width;
+2. the PURPLE output circos at full height, with the Battenberg distance and PURPLE purity/ploidy
+   range plots stacked beside it.
 An id with no usable analysis of any tool gets no report; its `report` column says `NO_DATA`.
 
 ## Requirements

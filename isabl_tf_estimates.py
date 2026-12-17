@@ -270,16 +270,12 @@ def purple(sid):
     res["range"] = {k: _float(row, k)
                     for k in ("minPurity", "maxPurity", "minPloidy", "maxPloidy")}
     res["run"] = run
-    r = res["range"]
+    res["fit_status"] = row.get("status") or None
     res["extra"] += [
         ("app", app),
-        ("purity range", f"{_fmt(r['minPurity'], 2)} - {_fmt(r['maxPurity'], 2)}"),
-        ("ploidy range", f"{_fmt(r['minPloidy'], 2)} - {_fmt(r['maxPloidy'], 2)}"),
         ("run", run + ("" if res["stage"] == "final" else
                        f" (newest of {len(runs)})" if len(runs) > 1 else "")),
     ]
-    if row.get("status"):
-        res["extra"].append(("fit status", row["status"]))
     plot_dir = os.path.join(d, "plot")
     res["plots"] += [
         ("PURPLE: output circos", first_match(plot_dir, ["{sid}.circos.png"], sid)),
@@ -315,8 +311,97 @@ def _status_text(res):
     return "error" if res["note"].startswith("error") else "not available"
 
 
+def _titled(res, title, sep="   "):
+    """Plot title with the tool's estimate, e.g. 'ACE: best fits  (purity 0.90, ploidy 2.00)'."""
+    return f"{title}{sep}(purity {_fmt(res['purity'], 2)}, ploidy {_fmt(res['ploidy'], 2)})"
+
+
 def _plots(results):
-    return [p for r in results if r["stage"] for p in r["plots"]]
+    return [(_titled(r, t), src) for r in results if r["stage"] for t, src in r["plots"]]
+
+
+def _range(res, lo, hi):
+    rng = res.get("range") or {}
+    if rng.get(lo) is None or rng.get(hi) is None:
+        return "-"
+    return f"{rng[lo]:.2f} - {rng[hi]:.2f}"
+
+
+def _warning(res):
+    """A fit status worth flagging (PURPLE: anything but NORMAL), else ''."""
+    fs = res.get("fit_status")
+    return f"fit status {fs}" if fs and fs != "NORMAL" else ""
+
+
+def table_rows(results):
+    """(tool, status, stage, purity, ploidy, purity range, ploidy range,
+    notes, warning) per tool."""
+    rows = []
+    for r in results:
+        notes = "; ".join(f"{k}: {v}" for k, v in r["extra"])
+        if r["note"]:
+            notes = (notes + "; " if notes else "") + r["note"]
+        rows.append((r["tool"], _status_text(r), r["stage"], _fmt(r["purity"]),
+                     _fmt(r["ploidy"]), _range(r, "minPurity", "maxPurity"),
+                     _range(r, "minPloidy", "maxPloidy"), notes, _warning(r)))
+    return rows
+
+
+def draw_comparison(ax_purity, ax_ploidy, results):
+    """One row per tool: a dot at the estimate (coloured by status) and, for
+    PURPLE, a bar over its purity/ploidy range."""
+    tools = [r["tool"] for r in results]
+    ys = list(range(len(results)))[::-1]
+    ploidies = [r["ploidy"] for r in results if r["ploidy"] is not None]
+    ranges = [(r.get("range") or {}).get("maxPloidy") for r in results]
+    top = max([5.0] + [p + 0.5 for p in ploidies] + [x + 0.3 for x in ranges if x])
+    for ax, key, lo, hi, xlim, label in (
+            (ax_purity, "purity", "minPurity", "maxPurity", (0, 1.05), "Purity"),
+            (ax_ploidy, "ploidy", "minPloidy", "maxPloidy", (0, top), "Ploidy")):
+        for y, r in zip(ys, results):
+            rng = r.get("range") or {}
+            if rng.get(lo) is not None and rng.get(hi) is not None:
+                ax.plot([rng[lo], rng[hi]], [y, y], color=COLORS[r["stage"]],
+                        alpha=0.3, linewidth=7, solid_capstyle="round", zorder=1)
+            v = r[key]
+            if v is None:
+                ax.text(xlim[0] + 0.01 * xlim[1], y, "n/a", va="center",
+                        fontsize=8, color=COLORS[None])
+                continue
+            ax.scatter([v], [y], s=60, color=COLORS[r["stage"]], zorder=3,
+                       edgecolor="white", linewidth=0.8)
+            ax.annotate(f"{v:.2f}", (v, y), xytext=(0, 7), textcoords="offset points",
+                        ha="center", fontsize=8)
+        ax.set_xlim(*xlim)
+        ax.set_ylim(-0.6, len(results) - 0.3)
+        ax.set_yticks(ys)
+        ax.set_yticklabels(tools, fontsize=9)
+        ax.set_xlabel(label, fontsize=9)
+        ax.tick_params(axis="x", labelsize=8)
+        ax.grid(axis="x", color="#e5e5e5", linewidth=0.6)
+        ax.set_axisbelow(True)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+    ax_ploidy.set_yticklabels([])
+    if any(r.get("range") for r in results):
+        ax_purity.set_title("dot = estimate, bar = PURPLE range; green = final, "
+                            "amber = intermediate", loc="left", fontsize=7.5,
+                            color="#57606a")
+
+
+def comparison_png(results):
+    import io
+
+    import matplotlib.pyplot as plt
+
+    fig, (a, b) = plt.subplots(1, 2, figsize=(10, 1.9))
+    draw_comparison(a, b, results)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
+    plt.close(fig)
+    return buf.getvalue()
 
 
 def write_html(path, sid, normal, results):
@@ -327,25 +412,26 @@ def write_html(path, sid, normal, results):
         f"<title>{e(sid)}: tumour fraction estimates</title>",
         f"<style>{HTML_CSS}.na{{background:{COLORS[None]}}}"
         "th{text-align:left;padding:4px 14px 4px 0;border-bottom:2px solid #d0d7de;"
-        "font-size:13px;color:#57606a}</style></head><body>",
+        "font-size:13px;color:#57606a}.warn{color:#cf222e;font-weight:600}"
+        ".num{font-variant-numeric:tabular-nums}</style></head><body>",
         f"<h1>{e(sid)}: tumour fraction estimates</h1>",
         f"<p class='note'>Normal: {e(normal)}. Each tool is tagged by the status of its "
         "newest Isabl analysis: <b>final</b> = finalised solution, "
         "<b>intermediate</b> = not finalised yet.</p>",
         "<h2>Estimates</h2><table><tr><th>Tool</th><th>Status</th><th>Purity</th>"
-        "<th>Ploidy</th><th>Details</th></tr>",
+        "<th>Ploidy</th><th>Purity range</th><th>Ploidy range</th><th>Notes</th></tr>",
     ]
-    for r in results:
-        tag = r["stage"] or "na"
-        details = "; ".join(f"{k}: {v}" for k, v in r["extra"])
-        if r["note"]:
-            details = (details + "; " if details else "") + r["note"]
+    for tool, status, stage, pur, plo, prng, plrng, notes, warn in table_rows(results):
+        tag = stage or "na"
         out.append(
-            f"<tr><td><b>{e(r['tool'])}</b></td>"
-            f"<td><span class='tag {tag}'>{e(_status_text(r))}</span></td>"
-            f"<td>{_fmt(r['purity'])}</td><td>{_fmt(r['ploidy'])}</td>"
-            f"<td>{e(details)}</td></tr>")
+            f"<tr><td><b>{e(tool)}</b></td>"
+            f"<td><span class='tag {tag}'>{e(status)}</span></td>"
+            f"<td class='num'>{pur}</td><td class='num'>{plo}</td>"
+            f"<td class='num'>{prng}</td><td class='num'>{plrng}</td>"
+            f"<td>{f'<span class=warn>{e(warn)}</span><br>' if warn else ''}"
+            f"<span class='note'>{e(notes)}</span></td></tr>")
     out.append("</table>")
+    out.append(_img_tag(comparison_png(results), "comparison"))
 
     out.append("<h2>Plots</h2>")
     for title, src in _plots(results):
@@ -367,8 +453,9 @@ def write_html(path, sid, normal, results):
 
 
 def write_pdf(path, sid, normal, results):
-    """A4 landscape. Page 1: the estimates table and the Battenberg and ACE
-    plots. Page 2: the PURPLE plots."""
+    """A4 landscape, 2 pages.
+    Page 1: estimates table, comparison strip, ACE best fits (full width).
+    Page 2: Battenberg distance, PURPLE circos, PURPLE purity/ploidy range."""
     import io
     import textwrap
 
@@ -376,10 +463,11 @@ def write_pdf(path, sid, normal, results):
     from matplotlib.backends.backend_pdf import PdfPages
 
     a4 = (11.69, 8.27)
+    by_tool = {r["tool"]: r for r in results}
 
     def show(ax, title, src):
         ax.axis("off")
-        ax.set_anchor("N")          # image (and its title) at the top of its box
+        ax.set_anchor("NW")         # image top-left, so its title sits right above it
         ax.set_title(title, fontsize=9, loc="left")
         if src:
             ax.imshow(plt.imread(io.BytesIO(_png_bytes(src)), format="png"))
@@ -387,47 +475,81 @@ def write_pdf(path, sid, normal, results):
             ax.text(0.5, 0.5, "not found", ha="center", va="center",
                     color="#cf222e", transform=ax.transAxes)
 
-    def page(pdf, plots, header):
-        fig = plt.figure(figsize=a4)
-        top = 0.93
+    def header(fig):
         fig.text(0.04, 0.955, f"{sid}: tumour fraction estimates", fontsize=15,
                  weight="bold")
-        if header:
-            fig.text(0.04, 0.925, f"Normal: {normal}", fontsize=8, color="#57606a")
-            cols = (0.04, 0.16, 0.30, 0.39, 0.48)
-            y = 0.89
-            for x, h in zip(cols, ("Tool", "Status", "Purity", "Ploidy", "Details")):
-                fig.text(x, y, h, fontsize=9, color="#57606a", weight="bold")
-            for r in results:
-                y -= 0.035
-                details = "; ".join(f"{k}: {v}" for k, v in r["extra"])
-                if r["note"]:
-                    details = (details + "; " if details else "") + r["note"]
-                lines = textwrap.wrap(details, 110)[:2] or [""]
-                fig.text(cols[0], y, r["tool"], fontsize=10, weight="bold", va="top")
-                fig.text(cols[1], y, _status_text(r), fontsize=10, va="top",
-                         color=COLORS[r["stage"]], weight="bold")
-                fig.text(cols[2], y, _fmt(r["purity"]), fontsize=10, va="top")
-                fig.text(cols[3], y, _fmt(r["ploidy"]), fontsize=10, va="top")
-                fig.text(cols[4], y, "\n".join(lines), fontsize=7.5, va="top")
-                y -= 0.012 * (len(lines) - 1)
-            top = y - 0.04
-        if plots:
-            n = len(plots)
-            width = 0.92 / n
-            for i, (title, src) in enumerate(plots):
-                show(fig.add_axes((0.04 + i * width, 0.04, width - 0.02, top - 0.07)),
-                     title, src)
+        fig.text(0.04, 0.927, f"Normal: {normal}   |   generated "
+                 f"{datetime.datetime.now():%Y-%m-%d %H:%M}", fontsize=8,
+                 color="#57606a")
+
+    def tool_plots(tool, sep="   "):
+        r = by_tool[tool]
+        return [(_titled(r, t, sep), src) for t, src in r["plots"]] if r["stage"] else []
+
+    def page1(pdf):
+        fig = plt.figure(figsize=a4)
+        header(fig)
+        cols = (0.04, 0.135, 0.245, 0.305, 0.365, 0.46, 0.555)
+        heads = ("Tool", "Status", "Purity", "Ploidy", "Purity range",
+                 "Ploidy range", "Notes")
+        y = 0.885
+        for x, h in zip(cols, heads):
+            fig.text(x, y, h, fontsize=8.5, color="#57606a", weight="bold")
+        fig.add_artist(plt.Line2D([0.04, 0.96], [y - 0.008] * 2, color="#d0d7de",
+                                  linewidth=1.2))
+        for tool, status, stage, pur, plo, prng, plrng, notes, warn in table_rows(results):
+            y -= 0.036
+            fig.text(cols[0], y, tool, fontsize=10, weight="bold", va="top")
+            fig.text(cols[1], y, status, fontsize=10, va="top", weight="bold",
+                     color=COLORS[stage])
+            for x, v in zip(cols[2:6], (pur, plo, prng, plrng)):
+                fig.text(x, y, v, fontsize=10, va="top")
+            lines = ([warn] if warn else []) + textwrap.wrap(notes, 75)[:2]
+            for i, line in enumerate(lines):
+                fig.text(cols[6], y - 0.017 * i, line, va="top",
+                         fontsize=8 if i or not warn else 8.5,
+                         color="#cf222e" if warn and i == 0 else "#1f2328",
+                         weight="bold" if warn and i == 0 else "normal")
+            y -= 0.017 * max(len(lines) - 1, 0)
+        fig.add_artist(plt.Line2D([0.04, 0.96], [y - 0.022] * 2, color="#eaeef2",
+                                  linewidth=1))
+
+        # comparison strip under the table
+        strip_top = y - 0.05
+        h = 0.15
+        draw_comparison(fig.add_axes((0.11, strip_top - h, 0.36, h)),
+                        fig.add_axes((0.56, strip_top - h, 0.36, h)), results)
+
+        ace = tool_plots("ACE")
+        if ace:
+            show(fig.add_axes((0.04, 0.03, 0.92, strip_top - h - 0.12)), *ace[0])
         pdf.savefig(fig)
         plt.close(fig)
 
-    by_tool = {r["tool"]: [p for p in r["plots"]] if r["stage"] else [] for r in results}
+    def page2(pdf, big, small):
+        """`big` (the PURPLE circos) large on the left at full height; the
+        `small` plots (Battenberg distance, PURPLE range) stacked on the right.
+        Without a big plot, the small ones sit side by side."""
+        fig = plt.figure(figsize=a4)
+        header(fig)
+        if big:
+            show(fig.add_axes((0.04, 0.03, 0.56, 0.83)), *big)
+            boxes = [(0.63, 0.47, 0.34, 0.39), (0.63, 0.03, 0.34, 0.39)]
+        else:
+            boxes = [(0.04, 0.03, 0.45, 0.83), (0.51, 0.03, 0.45, 0.83)]
+        for box, (title, src) in zip(boxes, small):
+            show(fig.add_axes(box), title, src)
+        pdf.savefig(fig)
+        plt.close(fig)
 
     def write(tmp):
         with PdfPages(tmp) as pdf:
-            page(pdf, by_tool["Battenberg"] + by_tool["ACE"], header=True)
-            if by_tool["PURPLE"]:
-                page(pdf, by_tool["PURPLE"], header=False)
+            page1(pdf)
+            purple_plots = tool_plots("PURPLE", "\n")      # [circos, range]
+            big = purple_plots[0] if purple_plots else None
+            small = tool_plots("Battenberg", "\n") + purple_plots[1:]
+            if big or small:
+                page2(pdf, big, small)
     _atomic_write(path, write)
 
 
