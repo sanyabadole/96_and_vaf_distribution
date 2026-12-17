@@ -1,0 +1,2 @@
+matplotlib
+# isabl_cli must also be installed and configured for your Isabl instance

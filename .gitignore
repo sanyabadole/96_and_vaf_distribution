@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# never commit patient data or generated outputs
+*.vcf
+*.vcf.gz
+*.tbi
+*.bam
+*.fa
+*.fasta
+*.fai
+summary.tsv
+*.png
+*.pdf
+*.tsv
+ids*.txt

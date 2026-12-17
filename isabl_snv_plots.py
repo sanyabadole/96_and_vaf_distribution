@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""
+Make SBS96 (COSMIC-style trinucleotide) and VAF distribution plots for Isabl
+ANNOT_SNVS results.
+
+For each system id in the input file:
+  1. Ask the Isabl API for the ANNOT_SNVS analysis whose target is that id
+     (read-only GET requests; nothing in Isabl is modified).
+  2. Find <storage_url>/merged/<id>_vs_<normal>.snvs.pass.vcf.gz
+  3. Write into <outdir>/<id>/:
+       <id>.sbs96.pdf / .png           96-channel trinucleotide spectrum
+                                       (high-confidence SNVs)
+       <id>.vaf_all_pass.pdf / .png    VAF density, all PASS SNVs
+       <id>.vaf_high_conf.pdf / .png   VAF density, high-confidence SNVs
+                                       (PASS and called by >= 2 callers)
+       <id>.sbs96.tsv                  the 96 counts used for the plot
+  4. Write <outdir>/summary.tsv with one row per id (OK / SKIPPED / FAILED).
+
+Safety:
+  * Input VCFs and the reference FASTA are only ever opened read-only.
+  * Nothing is written outside <outdir>.  Ids are validated so they cannot
+    escape <outdir> (no '/', '..', etc.).
+  * Existing outputs are never overwritten unless --overwrite is given.
+    Files are written to a temp name and atomically renamed, so a crash never
+    leaves a half-written plot behind.
+  * If Isabl returns more than one candidate analysis, the id fails, unless
+    --pick-latest is given.
+  * The REF base of every variant is checked against the reference FASTA. If
+    too many mismatch (wrong genome build), the id fails instead of making a
+    misleading plot.
+  * One bad id never stops the others; exit code is 1 if any id failed.
+
+Usage:
+  python isabl_snv_plots.py ids.txt out_dir
+  python isabl_snv_plots.py ids.txt out_dir --dry-run      # only resolve paths
+"""
+
+import argparse
+import datetime
+import glob
+import gzip
+import os
+import re
+import sys
+import tempfile
+import traceback
+from collections import Counter
+
+# --------------------------------------------------------------------------- #
+# Constants
+# --------------------------------------------------------------------------- #
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
+CALLERS = ("caveman", "mutect", "strelka")
+COMP = str.maketrans("ACGTN", "TGCAN")
+BASES = "ACGT"
+SUBS = ("C>A", "C>G", "C>T", "T>A", "T>C", "T>G")
+# COSMIC SBS96 palette
+SUB_COLORS = {
+    "C>A": "#1EBFF0",
+    "C>G": "#050708",
+    "C>T": "#E62725",
+    "T>A": "#CBCACB",
+    "T>C": "#A1CF64",
+    "T>G": "#EDC8C5",
+}
+# Canonical COSMIC channel order, e.g. A[C>A]A, A[C>A]C, ...
+CHANNELS = [
+    f"{five}[{sub}]{three}" for sub in SUBS for five in BASES for three in BASES
+]
+
+
+class SampleError(Exception):
+    """A problem with one id that should not stop the others."""
+
+
+def log(msg):
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# Input ids
+# --------------------------------------------------------------------------- #
+
+
+def read_ids(path):
+    """Read one id per line. Blank lines and '#' comments are ignored."""
+    ids, bad, seen = [], [], set()
+    with open(path, "r") as fh:
+        for lineno, line in enumerate(fh, 1):
+            sid = line.split("#", 1)[0].strip()
+            if not sid:
+                continue
+            if not ID_RE.match(sid) or ".." in sid:
+                bad.append(f"line {lineno}: {sid!r}")
+                continue
+            if sid in seen:
+                log(f"WARNING: duplicate id {sid} (line {lineno}) ignored")
+                continue
+            seen.add(sid)
+            ids.append(sid)
+    if bad:
+        raise SystemExit(
+            "ERROR: invalid id(s) in input file, fix them and rerun:\n  "
+            + "\n  ".join(bad)
+        )
+    if not ids:
+        raise SystemExit("ERROR: no ids found in input file")
+    return ids
+
+
+# --------------------------------------------------------------------------- #
+# Isabl lookup (read-only)
+# --------------------------------------------------------------------------- #
+
+
+def find_analysis(sid, app_name, app_version, pick_latest):
+    """Return the ANNOT_SNVS analysis for target `sid` (GET requests only)."""
+    from isabl_cli import api  # imported lazily so --help works anywhere
+
+    analyses = api.get_instances(
+        "analyses",
+        verbose=False,
+        application__name=app_name,
+        targets__system_id=sid,
+    )
+    if app_version:
+        analyses = [a for a in analyses if a["application"]["version"] == app_version]
+    if not analyses:
+        raise SampleError(f"no {app_name} analysis found with target {sid}")
+
+    succeeded = [a for a in analyses if a["status"] == "SUCCEEDED"]
+    if not succeeded:
+        states = ", ".join(f"pk {a['pk']}={a['status']}" for a in analyses)
+        raise SampleError(f"no SUCCEEDED {app_name} analysis ({states})")
+
+    succeeded.sort(key=lambda a: a["pk"])
+    if len(succeeded) > 1:
+        desc = "; ".join(
+            f"pk {a['pk']} v{a['application']['version']} vs "
+            + ",".join(r["system_id"] for r in a.get("references") or [])
+            for a in succeeded
+        )
+        if not pick_latest:
+            raise SampleError(
+                f"{len(succeeded)} SUCCEEDED analyses ({desc}). Rerun with "
+                "--pick-latest to use the highest pk, or --app-version to narrow"
+            )
+        log(f"  {sid}: {len(succeeded)} candidates ({desc}); using latest")
+    return succeeded[-1]
+
+
+def find_vcf(sid, storage_url):
+    merged = os.path.join(storage_url, "merged")
+    if not os.path.isdir(merged):
+        raise SampleError(f"merged directory not found: {merged}")
+    hits = sorted(
+        set(glob.glob(os.path.join(merged, f"{glob.escape(sid)}_vs_*.snvs.pass.vcf.gz")))
+        | set(glob.glob(os.path.join(merged, f"{glob.escape(sid)}.snvs.pass.vcf.gz")))
+    )
+    if not hits:
+        raise SampleError(f"no {sid}*.snvs.pass.vcf.gz in {merged}")
+    if len(hits) > 1:
+        raise SampleError(f"several pass VCFs in {merged}: {hits}")
+    return hits[0]
+
+
+# --------------------------------------------------------------------------- #
+# Reference FASTA (indexed, read-only, no external dependencies)
+# --------------------------------------------------------------------------- #
+
+
+class IndexedFasta:
+    """Minimal random-access reader using the samtools .fai index."""
+
+    def __init__(self, path):
+        fai = path + ".fai"
+        if not os.path.isfile(path):
+            raise SampleError(f"reference FASTA not found: {path}")
+        if not os.path.isfile(fai):
+            raise SampleError(f"reference index not found: {fai} (samtools faidx)")
+        if path.endswith(".gz"):
+            raise SampleError("gzipped FASTA is not supported; use the plain .fa")
+        self.path = path
+        self.index = {}
+        with open(fai) as fh:
+            for line in fh:
+                name, length, offset, linebases, linewidth = line.split("\t")[:5]
+                self.index[name] = tuple(
+                    map(int, (length, offset, linebases, linewidth))
+                )
+        self.fh = open(path, "rb")
+
+    def close(self):
+        self.fh.close()
+
+    def resolve(self, chrom):
+        if chrom in self.index:
+            return chrom
+        alt = chrom[3:] if chrom.startswith("chr") else "chr" + chrom
+        if alt in self.index:
+            return alt
+        if chrom in ("MT", "chrM"):
+            for c in ("MT", "chrM", "M"):
+                if c in self.index:
+                    return c
+        return None
+
+    def fetch(self, chrom, start, end):
+        """0-based half-open [start, end). Returns '' if out of range."""
+        length, offset, linebases, linewidth = self.index[chrom]
+        if start < 0 or end > length:
+            return ""
+        first = offset + (start // linebases) * linewidth + start % linebases
+        last = offset + ((end - 1) // linebases) * linewidth + (end - 1) % linebases
+        self.fh.seek(first)
+        raw = self.fh.read(last - first + 1)
+        return raw.replace(b"\n", b"").replace(b"\r", b"").decode().upper()
+
+
+# --------------------------------------------------------------------------- #
+# VCF parsing
+# --------------------------------------------------------------------------- #
+
+
+def _fmt(format_keys, sample_field):
+    if sample_field in (".", "./.", ""):
+        return {}
+    return dict(zip(format_keys, sample_field.split(":")))
+
+
+def _num(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v else None  # drop NaN
+
+
+def vaf_strelka(f, ref, alt):
+    """Strelka SNV VAF from tier-1 base counts: alt / (ref + alt)."""
+    try:
+        r = int(f[f"{ref}U"].split(",")[0])
+        a = int(f[f"{alt}U"].split(",")[0])
+    except (KeyError, ValueError):
+        return None
+    return a / (r + a) if r + a > 0 else None
+
+
+def vaf_mutect(f, ref, alt):
+    return _num(f.get("AF", "").split(",")[0])
+
+
+def vaf_caveman(f, ref, alt):
+    return _num(f.get("PM"))
+
+
+VAF_FUNCS = {"strelka": vaf_strelka, "mutect": vaf_mutect, "caveman": vaf_caveman}
+
+
+def parse_vcf(vcf, pass_only, vaf_order):
+    """Yield (chrom, pos, ref, alt, vaf, vaf_source, n_callers) for SNVs."""
+    header_ref = None
+    tumor_cols = {}
+    stats = Counter()
+
+    with gzip.open(vcf, "rt") as fh:
+        for line in fh:
+            if line.startswith("##"):
+                if line.startswith("##reference="):
+                    header_ref = line.strip().split("=", 1)[1]
+                continue
+            if line.startswith("#CHROM"):
+                cols = line.rstrip("\n").split("\t")
+                for i, c in enumerate(cols):
+                    for caller in CALLERS:
+                        if c.lower() in (f"{caller}_tumor", f"{caller}_tumour"):
+                            tumor_cols[caller] = i
+                if not tumor_cols:
+                    raise SampleError(f"no <caller>_TUMOR columns in VCF header: {cols[9:]}")
+                yield ("__header__", header_ref, tumor_cols)
+                continue
+
+            stats["records"] += 1
+            p = line.rstrip("\n").split("\t")
+            ref, alt, filt, info = p[3].upper(), p[4].upper(), p[6], p[7]
+            if len(ref) != 1 or len(alt) != 1 or ref not in BASES or alt not in BASES:
+                stats["not_snv"] += 1
+                continue
+            if pass_only and filt != "PASS":
+                stats["filtered_not_pass"] += 1
+                continue
+            info_flags = set(info.split(";"))
+            n_callers = sum(f"PASSED_{c}" in info_flags for c in CALLERS)
+
+            keys = p[8].split(":")
+            vaf, src = None, None
+            for caller in vaf_order:
+                if caller in tumor_cols:
+                    f = _fmt(keys, p[tumor_cols[caller]])
+                    v = VAF_FUNCS[caller](f, ref, alt) if f else None
+                    if v is not None:
+                        vaf, src = v, caller
+                        break
+            stats["kept"] += 1
+            yield (p[0], int(p[1]), ref, alt, vaf, src, n_callers)
+
+    yield ("__stats__", stats, None)
+
+
+# --------------------------------------------------------------------------- #
+# SBS96 / VAF computation
+# --------------------------------------------------------------------------- #
+
+
+def channel(context, ref, alt):
+    """Pyrimidine-centred COSMIC channel, e.g. 'A[C>T]G'; None if ambiguous."""
+    if len(context) != 3 or "N" in context or context[1] != ref:
+        return None
+    if ref in "GA":
+        context = context.translate(COMP)[::-1]
+        alt = alt.translate(COMP)
+    return f"{context[0]}[{context[1]}>{alt}]{context[2]}"
+
+
+def process_vcf(vcf, reference_override, args):
+    counts = Counter()                     # SBS96, high-confidence set
+    vafs = {"all": [], "hc": []}
+    vaf_src = {"all": Counter(), "hc": Counter()}
+    n_hc = 0
+    fasta = None
+    ref_path = None
+    mismatches = no_context = 0
+    stats = Counter()
+    vaf_order = [args.vaf_caller] + [c for c in CALLERS if c != args.vaf_caller]
+    if args.vaf_no_fallback:
+        vaf_order = [args.vaf_caller]
+
+    try:
+        for rec in parse_vcf(vcf, not args.include_non_pass, vaf_order):
+            if rec[0] == "__header__":
+                ref_path = reference_override or rec[1]
+                if not ref_path:
+                    raise SampleError("VCF has no ##reference= line; pass --reference")
+                fasta = IndexedFasta(ref_path)
+                continue
+            if rec[0] == "__stats__":
+                stats = rec[1]
+                continue
+
+            chrom, pos, ref, alt, vaf, src, n_callers = rec
+            hc = n_callers >= args.min_callers
+            n_hc += hc
+            if vaf is not None:
+                vafs["all"].append(vaf)
+                vaf_src["all"][src] += 1
+                if hc:
+                    vafs["hc"].append(vaf)
+                    vaf_src["hc"][src] += 1
+
+            # The reference sanity checks run on every SNV; only
+            # high-confidence SNVs go into the SBS96 spectrum.
+
+            fchrom = fasta.resolve(chrom)
+            if fchrom is None:
+                no_context += 1
+                continue
+            ctx = fasta.fetch(fchrom, pos - 2, pos + 1)
+            if len(ctx) == 3 and ctx[1] != ref:
+                mismatches += 1
+                continue
+            ch = channel(ctx, ref, alt)
+            if ch is None:
+                no_context += 1
+                continue
+            if hc:
+                counts[ch] += 1
+    finally:
+        if fasta:
+            fasta.close()
+
+    kept = stats.get("kept", 0)
+    if kept == 0:
+        raise SampleError(f"0 SNVs left after filtering ({dict(stats)})")
+    if mismatches / kept > args.max_ref_mismatch:
+        raise SampleError(
+            f"{mismatches}/{kept} variants have REF different from {ref_path}: "
+            "wrong reference genome? Use --reference with the right FASTA"
+        )
+    if no_context / kept > args.max_ref_mismatch:
+        raise SampleError(
+            f"{no_context}/{kept} variants have no usable trinucleotide context in "
+            f"{ref_path} (contig missing, out of range or N): wrong reference genome?"
+        )
+    return {
+        "counts": counts,
+        "vafs": vafs,
+        "vaf_src": vaf_src,
+        "stats": stats,
+        "n_hc": n_hc,
+        "mismatches": mismatches,
+        "no_context": no_context,
+        "reference": ref_path,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Plotting
+# --------------------------------------------------------------------------- #
+
+
+def _umask_mode():
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def _save(fig, final_path, dpi):
+    """Write to a temp file in the same dir, then atomically rename."""
+    d, base = os.path.split(final_path)
+    ext = os.path.splitext(base)[1]
+    fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=ext, dir=d)
+    os.close(fd)
+    try:
+        fig.savefig(tmp, dpi=dpi, bbox_inches="tight")
+        os.chmod(tmp, _umask_mode())
+        os.replace(tmp, final_path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def plot_sbs96(sid, counts, out_base, subtitle, dpi):
+    import matplotlib.pyplot as plt
+
+    values = [counts.get(c, 0) for c in CHANNELS]
+    total = sum(values)
+    colors = [SUB_COLORS[c[2:5]] for c in CHANNELS]
+
+    fig, ax = plt.subplots(figsize=(18, 4.5))
+    x = range(96)
+    ax.bar(x, values, width=0.6, color=colors, edgecolor="none")
+    ymax = max(values) * 1.15 if total else 1
+    ax.set_ylim(0, ymax)
+    ax.set_xlim(-0.5, 95.5)
+
+    # coloured band + label per substitution class
+    for i, sub in enumerate(SUBS):
+        ax.add_patch(
+            plt.Rectangle(
+                (i * 16 - 0.4, ymax * 1.01), 15.8, ymax * 0.05,
+                color=SUB_COLORS[sub], clip_on=False, transform=ax.transData,
+            )
+        )
+        ax.text(i * 16 + 7.5, ymax * 1.09, sub, ha="center", va="bottom",
+                fontsize=13, fontweight="bold")
+
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(
+        [f"{c[0]}{c[2]}{c[6]}" for c in CHANNELS],
+        rotation=90, fontsize=7, family="monospace",
+    )
+    for lbl, c in zip(ax.get_xticklabels(), CHANNELS):
+        lbl.set_color("#333333")
+    ax.tick_params(axis="x", length=0)
+    ax.set_ylabel("Number of SBS")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.set_title(f"{sid}   (n = {total:,} SNVs)\n{subtitle}",
+                 loc="left", fontsize=10, pad=48)
+    # (title has 3 lines; pad leaves room for the coloured class bands)
+
+    for ext in ("pdf", "png"):
+        _save(fig, f"{out_base}.{ext}", dpi)
+    plt.close(fig)
+
+
+def gaussian_kde(values, grid):
+    """Gaussian KDE (Scott's bandwidth) using numpy only."""
+    import numpy as np
+
+    x = np.asarray(values, dtype=float)
+    n = x.size
+    sd = x.std(ddof=1) if n > 1 else 0.0
+    bw = sd * n ** (-1 / 5) if sd > 0 else 0.02
+    dens = np.zeros_like(grid)
+    for start in range(0, n, 20000):      # chunk to keep memory bounded
+        chunk = x[start:start + 20000]
+        dens += np.exp(-0.5 * ((grid[:, None] - chunk[None, :]) / bw) ** 2).sum(axis=1)
+    return dens / (n * bw * np.sqrt(2 * np.pi))
+
+
+def plot_vaf(sid, vafs, vaf_src, out_base, title, subtitle, bins, dpi, color):
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    if vafs:
+        ax.hist(vafs, bins=bins, range=(0, 1), density=True, color=color,
+                alpha=0.35, edgecolor="white", linewidth=0.4)
+        grid = np.linspace(0, 1, 501)
+        ax.plot(grid, gaussian_kde(vafs, grid), color=color, linewidth=1.8,
+                label="density (KDE)")
+        s = sorted(vafs)
+        med = s[len(s) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) / 2
+        ax.axvline(med, color="#C44E52", linestyle="--", linewidth=1,
+                   label=f"median {med:.2f}")
+        ax.legend(frameon=False, fontsize=9)
+    else:
+        ax.text(0.5, 0.5, "no VAF values", ha="center", transform=ax.transAxes)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel("Variant allele fraction (tumour)")
+    ax.set_ylabel("Density")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    src = ", ".join(f"{k} {v:,}" for k, v in vaf_src.most_common())
+    ax.set_title(f"{sid}: {title}   (n = {len(vafs):,})\n{subtitle}\n"
+                 f"VAF from: {src or '-'}", loc="left", fontsize=8)
+
+    for ext in ("pdf", "png"):
+        _save(fig, f"{out_base}.{ext}", dpi)
+    plt.close(fig)
+
+
+def write_counts(path, counts):
+    d, base = os.path.split(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{base}.", dir=d)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write("MutationType\tcount\n")
+            for c in CHANNELS:
+                fh.write(f"{c}\t{counts.get(c, 0)}\n")
+        os.chmod(tmp, _umask_mode())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+# --------------------------------------------------------------------------- #
+# Driver
+# --------------------------------------------------------------------------- #
+
+
+def run_one(sid, args):
+    sample_dir = os.path.join(args.outdir, sid)
+    # guard: the resolved sample dir must be a direct child of outdir
+    if os.path.dirname(os.path.realpath(sample_dir)) != os.path.realpath(args.outdir):
+        raise SampleError(f"refusing to write outside {args.outdir}")
+
+    outputs = [os.path.join(sample_dir, f"{sid}.{k}.{e}")
+               for k in ("sbs96", "vaf_all_pass", "vaf_high_conf")
+               for e in ("pdf", "png")]
+    if not args.overwrite and all(os.path.exists(p) for p in outputs):
+        return "SKIPPED", "", "outputs exist (use --overwrite to redo)"
+
+    analysis = find_analysis(sid, args.app_name, args.app_version, args.pick_latest)
+    vcf = find_vcf(sid, analysis["storage_url"])
+    log(f"  {sid}: analysis pk {analysis['pk']} -> {vcf}")
+    if args.dry_run:
+        return "DRY_RUN", vcf, f"analysis pk {analysis['pk']}"
+
+    res = process_vcf(vcf, args.reference, args)
+
+    os.makedirs(sample_dir, exist_ok=True)
+    base = "PASS" if not args.include_non_pass else "any FILTER"
+    hc_filt = f"{base}, called by >= {args.min_callers} of caveman/mutect/strelka"
+    name = os.path.basename(vcf)
+    plot_sbs96(sid, res["counts"], os.path.join(sample_dir, f"{sid}.sbs96"),
+               f"{name}\n{hc_filt}", args.dpi)
+    plot_vaf(sid, res["vafs"]["all"], res["vaf_src"]["all"],
+             os.path.join(sample_dir, f"{sid}.vaf_all_pass"),
+             "all PASS SNVs" if not args.include_non_pass else "all SNVs",
+             f"{name}\n{base}, any caller", args.vaf_bins, args.dpi, "#4C72B0")
+    plot_vaf(sid, res["vafs"]["hc"], res["vaf_src"]["hc"],
+             os.path.join(sample_dir, f"{sid}.vaf_high_conf"),
+             "high-confidence SNVs", f"{name}\n{hc_filt}",
+             args.vaf_bins, args.dpi, "#2A7F62")
+    write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"), res["counts"])
+
+    st = res["stats"]
+    msg = (f"records={st.get('records', 0)} pass_snvs={st.get('kept', 0)} "
+           f"high_conf={res['n_hc']} in_sbs96={sum(res['counts'].values())} "
+           f"ref_mismatch={res['mismatches']} no_context={res['no_context']}")
+    return "OK", vcf, msg
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("ids_file", help="text file, one Isabl system id (tumour target) per line")
+    p.add_argument("outdir", help="output folder (created if missing)")
+
+    g = p.add_argument_group("variant selection")
+    g.add_argument("--min-callers", type=int, default=2, choices=(2, 3),
+                   help="high-confidence = PASSED_<caller> from at least this many "
+                        "callers (used for the SBS96 and the high-confidence VAF plot)")
+    g.add_argument("--include-non-pass", action="store_true",
+                   help="also keep records whose FILTER column is not PASS")
+
+    g = p.add_argument_group("VAF")
+    g.add_argument("--vaf-caller", default="strelka", choices=CALLERS,
+                   help="caller whose tumour VAF is used first")
+    g.add_argument("--vaf-no-fallback", action="store_true",
+                   help="don't fall back to the other callers when --vaf-caller has no value")
+    g.add_argument("--vaf-bins", type=int, default=50)
+
+    g = p.add_argument_group("Isabl lookup")
+    g.add_argument("--app-name", default="ANNOT_SNVS")
+    g.add_argument("--app-version", default=None, help="e.g. 3.0.0 (default: any)")
+    g.add_argument("--pick-latest", action="store_true",
+                   help="if several SUCCEEDED analyses match, use the highest pk")
+
+    g = p.add_argument_group("other")
+    g.add_argument("--reference", default=None,
+                   help="indexed FASTA (default: ##reference= from the VCF header)")
+    g.add_argument("--max-ref-mismatch", type=float, default=0.01,
+                   help="fail the id if more than this fraction of REF bases disagree with the FASTA")
+    g.add_argument("--overwrite", action="store_true", help="redo ids whose outputs exist")
+    g.add_argument("--dry-run", action="store_true",
+                   help="only find the VCFs; write nothing except summary.tsv")
+    g.add_argument("--dpi", type=int, default=200)
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    args.outdir = os.path.abspath(args.outdir)
+
+    if os.path.exists(args.outdir) and not os.path.isdir(args.outdir):
+        raise SystemExit(f"ERROR: {args.outdir} exists and is not a directory")
+    ids = read_ids(args.ids_file)
+    os.makedirs(args.outdir, exist_ok=True)
+    if not os.access(args.outdir, os.W_OK):
+        raise SystemExit(f"ERROR: cannot write to {args.outdir}")
+
+    import matplotlib
+    matplotlib.use("Agg")  # headless (HPC nodes have no display)
+
+    log(f"{len(ids)} id(s) -> {args.outdir}")
+    rows = []
+    for i, sid in enumerate(ids, 1):
+        log(f"[{i}/{len(ids)}] {sid}")
+        try:
+            status, vcf, msg = run_one(sid, args)
+        except SampleError as e:
+            status, vcf, msg = "FAILED", "", str(e)
+        except Exception as e:  # never let one id kill the batch
+            status, vcf, msg = "FAILED", "", f"{type(e).__name__}: {e}"
+            traceback.print_exc()
+        log(f"  {sid}: {status} {msg}")
+        rows.append((sid, status, vcf, msg))
+
+    summary = os.path.join(args.outdir, "summary.tsv")
+    fd, tmp = tempfile.mkstemp(prefix=".summary.", dir=args.outdir)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("system_id\tstatus\tvcf\tdetails\n")
+        for r in rows:
+            fh.write("\t".join(str(x).replace("\t", " ") for x in r) + "\n")
+    os.chmod(tmp, _umask_mode())
+    os.replace(tmp, summary)
+
+    n_failed = sum(r[1] == "FAILED" for r in rows)
+    log(f"done: {len(rows) - n_failed} ok/skipped, {n_failed} failed. See {summary}")
+    return 1 if n_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
