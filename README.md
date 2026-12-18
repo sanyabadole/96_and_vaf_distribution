@@ -199,7 +199,10 @@ Each report has these sections:
 - **SNVs:** the `ANNOT_SNVS` analysis and TSV, and a table per set with the number of SNVs, the
   median VAF, the VAF peaks and **2 x peak**. Then the VAF distributions (unfiltered and filtered,
   side by side) and the SBS96 profiles (unfiltered and filtered).
-- **Tumour fraction plots:** each tool's plots, as in the estimates report.
+- **Tumour fraction plots:** each tool's plots, as in the estimates report, plus the Battenberg
+  genome-wide copy-number plot right below the ACE best fits. It is the same plot as in the
+  Battenberg report, drawn from `<id>_subclones.txt` in the folder the Battenberg estimate came
+  from (final or `tmpBattenberg/`). It shows "not found" if that file is missing.
 - **Analyses:** the analyses and folders everything was read from.
 
 **Expected VAF lines.** Each VAF plot has a dash-dot line at purity / 2 for every tool that has a
@@ -212,7 +215,7 @@ The PDF is A4 landscape:
 
 1. the estimates table, the comparison strip, and the unfiltered and filtered VAF distributions;
 2. the SNV table and the unfiltered and filtered SBS96 profiles;
-3. the ACE best fits (if ACE is available);
+3. the ACE best fits, with the Battenberg genome-wide copy number below it (whichever are available);
 4. the PURPLE circos, Battenberg distance and PURPLE purity/ploidy range (as in the estimates report).
 
 Outputs:

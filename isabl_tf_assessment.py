@@ -8,7 +8,9 @@ For each system id in the input file (read-only GET requests):
 
   Tumour fraction  Battenberg, ACE and PURPLE purity and ploidy, final or
                    intermediate, with the comparison strip and each tool's
-                   plots, exactly as in isabl_tf_estimates.py
+                   plots, exactly as in isabl_tf_estimates.py, plus the
+                   Battenberg genome-wide copy-number plot (as in
+                   isabl_battenberg_report.py) below the ACE best fits
   SNVs             the SUCCEEDED ANNOT_SNVS analysis, read exactly as in
                    isabl_snv_plots.py, split into
                      unfiltered  every SNV in the annotated TSV
@@ -55,7 +57,16 @@ import os
 import sys
 import traceback
 
-from isabl_battenberg_report import _atomic_write, _fmt, _img_tag, describe
+from isabl_battenberg_report import (
+    GENOMEWIDE_TITLE,
+    _atomic_write,
+    _fmt,
+    _img_tag,
+    describe,
+    first_match,
+    plot_genomewide,
+    subclone_stats,
+)
 from isabl_snv_plots import (
     FILTER_RULE,
     SET_COLORS,
@@ -77,12 +88,12 @@ from isabl_tf_estimates import (
     A4,
     STATUS_NOTE,
     TSV_COLUMNS as TF_COLUMNS,
+    _titled,
     collect,
     html_analysis_rows,
     html_estimates,
     html_footer,
     html_head,
-    html_tool_plots,
     normal_of,
     pdf_cn_page,
     pdf_estimates,
@@ -218,11 +229,49 @@ def snv_source(snv):
 
 
 # --------------------------------------------------------------------------- #
+# Battenberg genome-wide copy number
+# --------------------------------------------------------------------------- #
+
+
+def genomewide(sid, results):
+    """(title, PNG bytes or None) of the genome-wide copy-number plot that
+    isabl_battenberg_report.py draws from <sid>_subclones.txt, read from the
+    same folder as the Battenberg estimate. None if Battenberg is unavailable."""
+    bb = next(r for r in results if r["tool"] == "Battenberg")
+    if not bb["stage"] or not bb["dir"]:
+        return None
+    title = _titled(bb, f"Battenberg: {GENOMEWIDE_TITLE[0].lower()}{GENOMEWIDE_TITLE[1:]}")
+    try:
+        sub = first_match(bb["dir"], ["{sid}_subclones.txt"], sid)
+        seg = subclone_stats(sub) if sub else None
+        if not seg or not seg["segs"]:
+            log(f"  {sid}: Battenberg: no usable {sid}_subclones.txt in {bb['dir']}")
+            return title, None
+        pp = {"purity": bb["purity"], "ploidy": bb["ploidy"]}
+        return title, plot_genomewide(sid, seg["segs"], pp)
+    except Exception as e:  # a missing plot never stops the report
+        log(f"  {sid}: Battenberg: genome-wide plot failed: {type(e).__name__}: {e}")
+        return title, None
+
+
+def report_plots(results, gw):
+    """Each tool's plots in tool order, with the genome-wide copy-number plot
+    right after the ACE best fits."""
+    plots = []
+    for r in results:
+        if r["stage"]:
+            plots += [(_titled(r, t), src) for t, src in r["plots"]]
+        if r["tool"] == "ACE" and gw:
+            plots.append(gw)
+    return plots
+
+
+# --------------------------------------------------------------------------- #
 # Report
 # --------------------------------------------------------------------------- #
 
 
-def write_html(path, sid, normal, results, snv, args):
+def write_html(path, sid, normal, results, snv, gw, args):
     e = html.escape
     out = html_head(f"{sid}: tumour fraction assessment")
     out.append(f"<p class='note'>Normal: {e(normal)}. {STATUS_NOTE}</p>")
@@ -259,7 +308,9 @@ def write_html(path, sid, normal, results, snv, args):
             out.append(_img_tag(snv["plots"][f"sbs96_{k}"], f"SBS96 {k}"))
 
     out.append("<h2>Tumour fraction plots</h2>")
-    out += html_tool_plots(results)
+    for title, src in report_plots(results, gw):
+        out.append(f"<h3>{e(title)}</h3>")
+        out.append(_img_tag(src, title) if src else "<div class='missing'>not found</div>")
 
     out.append("<h2>Analyses</h2><table>")
     out += html_analysis_rows(results)
@@ -269,11 +320,12 @@ def write_html(path, sid, normal, results, snv, args):
     write_text(path, out)
 
 
-def write_pdf(path, sid, normal, results, snv, args):
+def write_pdf(path, sid, normal, results, snv, gw, args):
     """A4 landscape.
     Page 1: TF estimates table, comparison strip, VAF unfiltered | filtered.
     Page 2: SNV table, SBS96 unfiltered and filtered.
-    Page 3: ACE best fits (if ACE is available).
+    Page 3: ACE best fits, Battenberg genome-wide copy number below it
+            (whichever are available).
     Page 4: PURPLE circos, Battenberg distance, PURPLE purity/ploidy range."""
     import textwrap
 
@@ -334,13 +386,19 @@ def write_pdf(path, sid, normal, results, snv, args):
         pdf.savefig(fig)
         plt.close(fig)
 
-    def page_ace(pdf):
+    def page_ace_cn(pdf):
         ace = tool_plots(results, "ACE")
-        if not ace:
+        if not (ace or gw):
             return
         fig = plt.figure(figsize=A4)
         header(fig)
-        pdf_show(fig.add_axes((0.04, 0.03, 0.92, 0.83)), *ace[0])
+        if ace and gw:
+            pdf_show(fig.add_axes((0.04, 0.42, 0.92, 0.44)), *ace[0])
+            pdf_show(fig.add_axes((0.04, 0.03, 0.92, 0.33)), *gw)
+        elif ace:
+            pdf_show(fig.add_axes((0.04, 0.03, 0.92, 0.83)), *ace[0])
+        else:
+            pdf_show(fig.add_axes((0.04, 0.50, 0.92, 0.36)), *gw)
         pdf.savefig(fig)
         plt.close(fig)
 
@@ -349,7 +407,7 @@ def write_pdf(path, sid, normal, results, snv, args):
             page1(pdf)
             if snv["plots"]:
                 page2(pdf)
-            page_ace(pdf)
+            page_ace_cn(pdf)
             pdf_cn_page(pdf, header, results)
     _atomic_write(path, write)
 
@@ -403,10 +461,11 @@ def run_one(sid, args):
         if normal == "-" and snv["analysis"]:
             normal = ",".join(x["system_id"]
                               for x in snv["analysis"].get("references") or []) or "-"
+        gw = genomewide(sid, results)
         if "html" in args.exts:
-            write_html(f"{base}.html", sid, normal, results, snv, args)
+            write_html(f"{base}.html", sid, normal, results, snv, gw, args)
         if "pdf" in args.exts:
-            write_pdf(f"{base}.pdf", sid, normal, results, snv, args)
+            write_pdf(f"{base}.pdf", sid, normal, results, snv, gw, args)
     return status, tsv_row(sid, results, snv)
 
 
