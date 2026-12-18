@@ -502,7 +502,10 @@ def pdf_show(ax, title, src):
     ax.set_anchor("NW")         # image top-left, so its title sits right above it
     ax.set_title(title, fontsize=9, loc="left")
     if src:
-        ax.imshow(plt.imread(io.BytesIO(_png_bytes(src)), format="png"))
+        # interpolation="none": the PDF keeps the PNG's own pixels instead of
+        # resampling it down to the figure's 100 dpi
+        ax.imshow(plt.imread(io.BytesIO(_png_bytes(src)), format="png"),
+                  interpolation="none")
     else:
         ax.text(0.5, 0.5, "not found", ha="center", va="center",
                 color="#cf222e", transform=ax.transAxes)
