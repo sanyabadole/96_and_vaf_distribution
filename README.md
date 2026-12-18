@@ -127,6 +127,55 @@ An intermediate report isn't rebuilt by itself after a refit or a force. Rerun w
 `--overwrite`. When the analysis finishes, the next run writes the final report. The old
 intermediate file stays in the folder.
 
+## Combined tumour fraction estimates
+
+`isabl_tf_estimates.py` puts the purity (tumour fraction) and ploidy of Battenberg, ACE and
+PURPLE side by side for each tumour id. It takes the same ids file.
+
+```bash
+python isabl_tf_estimates.py ids.txt my_reports --dry-run   # only the TSV, no reports
+python isabl_tf_estimates.py ids.txt my_reports             # reports + TSV
+python isabl_tf_estimates.py ids.txt my_reports --overwrite # rebuild existing reports
+```
+
+For each tool it takes the newest analysis of that tool for the tumour (REJECTED ones are skipped):
+
+| tool | Isabl app | purity and ploidy | plots |
+| --- | --- | --- | --- |
+| Battenberg | `BATTENBERG` | `<id>_purity_ploidy.txt` (3.0.0) or the `FRAC_GENOME` row of `*_rho_and_psi.txt` (1.4.0) | distance (purity/ploidy fit) |
+| ACE | `ACE` | `rho_psi.tsv` once finalised, else the first row of `ace/*_sqmodel.tsv`, as the ACE app reads them | `ace/*_bestFits.png` |
+| PURPLE | `PURPLE`, else `PURPLE_UNMATCHED` | `<id>.purple.purity.tsv`: purity, ploidy and the purity/ploidy range (`minPurity`-`maxPurity`, `minPloidy`-`maxPloidy`) | output circos, purity/ploidy range |
+
+Each tool is tagged by the status of its analysis:
+
+- **final:** `SUCCEEDED` (or `FINISHED`), the finalised solution.
+- **intermediate:** `IN_PROGRESS`. Battenberg is read from `tmpBattenberg/` and ACE from
+  `ace/*_sqmodel.tsv`. PURPLE is read from the newest `purple/purple_<minPurity>_<maxPurity>/` run.
+  For a final PURPLE, the report names the run that was finalised.
+- **not available:** no analysis, or any other status. **error:** a file was missing or
+  unreadable. The reason is shown in the report and in the TSV's `notes` column.
+
+Outputs:
+
+```
+<outdir>/
+├── tf_estimates.tsv             one row per id: status, purity and ploidy of each tool,
+│                                PURPLE range and run, notes (rewritten on every run)
+└── <id>/
+    └── <id>.tf_estimates.html / .pdf
+```
+
+Each report has an estimates table (tool, status, purity, ploidy, PURPLE purity and ploidy range,
+notes). A PURPLE fit status other than `NORMAL` (e.g. `NO_TUMOR`) is shown in red. Under the
+table, a comparison strip puts each tool's purity and ploidy on a shared axis. Each dot is coloured
+by status, and a bar shows the PURPLE range, so disagreement between the tools stands out. Each
+plot's title gives that tool's estimate. The PDF has 2 A4 landscape pages:
+
+1. the table, the comparison strip, and the ACE best fits at full width;
+2. the PURPLE output circos at full height, with the Battenberg distance and PURPLE purity/ploidy
+   range plots stacked beside it.
+An id with no usable analysis of any tool gets no report; its `report` column says `NO_DATA`.
+
 ## Requirements
 
 - Python ≥ 3.7
