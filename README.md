@@ -176,6 +176,62 @@ plot's title gives that tool's estimate. The PDF has 2 A4 landscape pages:
    range plots stacked beside it.
 An id with no usable analysis of any tool gets no report; its `report` column says `NO_DATA`.
 
+## Tumour fraction assessment report
+
+`isabl_tf_assessment.py` makes one complete report per tumour id. It combines everything in the
+tumour fraction estimates report with the SNV evidence: the unfiltered and filtered VAF
+distributions and SBS96 profiles. It takes the same ids file.
+
+```bash
+python isabl_tf_assessment.py ids.txt my_reports --dry-run   # only the TSV, no reports
+python isabl_tf_assessment.py ids.txt my_reports             # reports + TSV
+python isabl_tf_assessment.py ids.txt my_reports --overwrite # rebuild existing reports
+```
+
+Battenberg, ACE and PURPLE are read exactly as in `isabl_tf_estimates.py`. The SNVs are read
+exactly as in `isabl_snv_plots.py`: the SUCCEEDED `ANNOT_SNVS` analysis, with the same
+unfiltered/filtered sets. The VAF options (`--vaf-column`, `--vaf-xmax`, `--peak-min-frac`, …)
+and the lookup options (`--app-version`, `--pick-latest`) work the same way.
+
+Each report has these sections:
+
+- **Tumour fraction estimates:** the estimates table and the comparison strip.
+- **SNVs:** the `ANNOT_SNVS` analysis and TSV, and a table per set with the number of SNVs, the
+  median VAF, the VAF peaks and **2 x peak**. Then the VAF distributions (unfiltered and filtered,
+  side by side) and the SBS96 profiles (unfiltered and filtered).
+- **Tumour fraction plots:** each tool's plots, as in the estimates report.
+- **Analyses:** the analyses and folders everything was read from.
+
+**Expected VAF lines.** Each VAF plot has a dash-dot line at purity / 2 for every tool that has a
+purity. That is the VAF of a clonal heterozygous SNV in a copy-neutral diploid region. If a tool's
+purity is right, the clonal VAF peak should sit near its line. In the same way, **2 x peak** is the
+purity a peak would imply. Copy-number gains, LOH and subclonal SNVs move peaks away from purity / 2,
+so treat it as a sanity check, not an estimate. Use `--no-expected-vaf` to turn the lines off.
+
+The PDF is A4 landscape:
+
+1. the estimates table, the comparison strip, and the unfiltered and filtered VAF distributions;
+2. the SNV table and the unfiltered and filtered SBS96 profiles;
+3. the ACE best fits (if ACE is available);
+4. the PURPLE circos, Battenberg distance and PURPLE purity/ploidy range (as in the estimates report).
+
+Outputs:
+
+```
+<outdir>/
+├── tf_assessment.tsv            one row per id: the tf_estimates.tsv columns, then the
+│                                ANNOT_SNVS pk and TSV, SNV counts, median VAF and VAF peaks
+│                                per set, notes (rewritten on every run)
+└── <id>/
+    └── <id>.tf_assessment.html / .pdf
+```
+
+The SNV plots are embedded in the report (`--dpi`, default 150). No separate PNGs are written; use
+`isabl_snv_plots.py` for those. A problem with the SNVs (no `ANNOT_SNVS` analysis, a bad TSV) is
+shown in the report and the TSV's `notes`, and the rest of the report is still written. An id with
+neither a usable tool nor usable SNVs gets no report (`NO_DATA`). For `SKIPPED` and `DRY_RUN` ids
+the SNV TSV is only looked up, not read, so their SNV columns are `-`.
+
 ## Requirements
 
 - Python ≥ 3.7

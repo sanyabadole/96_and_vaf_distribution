@@ -357,6 +357,16 @@ def _save(fig, final_path, dpi):
 def plot_sbs96(sid, counts, out_base, title, subtitle, dpi, exts):
     import matplotlib.pyplot as plt
 
+    fig = draw_sbs96(sid, counts, title, subtitle)
+    for ext in exts:
+        _save(fig, f"{out_base}.{ext}", dpi)
+    plt.close(fig)
+
+
+def draw_sbs96(sid, counts, title, subtitle):
+    """The SBS96 spectrum as a matplotlib figure (the caller closes it)."""
+    import matplotlib.pyplot as plt
+
     values = [counts.get(c, 0) for c in CHANNELS]
     total = sum(values)
     colors = [SUB_COLORS[c[2:5]] for c in CHANNELS]
@@ -393,10 +403,7 @@ def plot_sbs96(sid, counts, out_base, title, subtitle, dpi, exts):
     # title has 3 lines; pad leaves room for the coloured class bands
     ax.set_title(f"{sid}: {title}   (n = {total:,} SNVs)\n{subtitle}",
                  loc="left", fontsize=10, pad=48)
-
-    for ext in exts:
-        _save(fig, f"{out_base}.{ext}", dpi)
-    plt.close(fig)
+    return fig
 
 
 BW_FLOOR = 0.005
@@ -479,6 +486,21 @@ def vaf_xmax(vafs, setting):
 def plot_vaf(sid, vafs, out_base, title, subtitle, caption, args, color):
     """Density histogram + KDE + median + labelled peaks. Returns the peak VAFs."""
     import matplotlib.pyplot as plt
+
+    fig, peaks_x = draw_vaf(sid, vafs, title, subtitle, caption, args, color)
+    for ext in args.exts:
+        _save(fig, f"{out_base}.{ext}", args.dpi)
+    plt.close(fig)
+    return peaks_x
+
+
+def draw_vaf(sid, vafs, title, subtitle, caption, args, color, markers=()):
+    """The VAF density plot as (figure, peak VAFs); the caller closes the figure.
+
+    `markers`: extra reference lines, (x, label, colour) each, e.g. the VAF
+    expected from a purity estimate. Lines beyond the x-axis are left out.
+    """
+    import matplotlib.pyplot as plt
     import numpy as np
 
     xmax = vaf_xmax(vafs, args.vaf_xmax)
@@ -521,8 +543,11 @@ def plot_vaf(sid, vafs, out_base, title, subtitle, caption, args, color):
                 first = False
                 ax.text(px + xmax * 0.01, min(dens[i], ymax) * 1.02, f"{px:.2f}",
                         fontsize=9, color="#333333", va="bottom")
+        for mx, label, mcolor in markers:
+            if mx is not None and 0 <= mx <= xmax:
+                ax.axvline(mx, color=mcolor, linestyle="-.", linewidth=1.3, label=label)
         ax.set_ylim(0, max(dens[shown].max(), bars.max()) * 1.15)
-        ax.legend(frameon=False, fontsize=9)
+        ax.legend(frameon=False, fontsize=9 if not markers else 7.5)
     else:
         ax.text(0.5, 0.5, "no VAF values", ha="center", transform=ax.transAxes)
         ax.set_ylim(bottom=0)
@@ -534,11 +559,7 @@ def plot_vaf(sid, vafs, out_base, title, subtitle, caption, args, color):
     cut = f"   |   x-axis cut at {xmax:.2f}: {above:,} SNVs above" if xmax < 1 else ""
     ax.set_title(f"{sid}: {title}   (n = {len(vafs):,})\n{subtitle}\n"
                  f"{caption}{cut}", loc="left", fontsize=8)
-
-    for ext in args.exts:
-        _save(fig, f"{out_base}.{ext}", args.dpi)
-    plt.close(fig)
-    return peaks_x
+    return fig, peaks_x
 
 
 def write_counts(path, counts):
@@ -554,6 +575,32 @@ def write_counts(path, counts):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+SET_COLORS = {"unfiltered": "#4C72B0", "filtered": "#2A7F62"}
+
+
+def missing_callers(res):
+    """Callers that never appear in CALLED_BY."""
+    return [c for c in CALLER_CODES.values() if c not in res["callers_seen"]]
+
+
+def set_labels(tsv, res):
+    """({set: (title, subtitle)}, missing callers) for the plot titles."""
+    name = os.path.basename(tsv)
+    absent = missing_callers(res)
+    note = f"  [no {'/'.join(absent)} calls in this file]" if absent else ""
+    labels = {
+        "unfiltered": ("unfiltered SNVs", f"{name}\nall SNVs in the TSV"),
+        "filtered": ("filtered SNVs", f"{name}\n{FILTER_RULE}{note}"),
+    }
+    return labels, absent
+
+
+def vaf_caption(res, k, args):
+    miss = res["vaf_missing"][k]
+    return f"VAF: {args.vaf_column}" + (
+        f" ({miss:,} SNVs without a VAF left out)" if miss else "")
 
 
 # --------------------------------------------------------------------------- #
@@ -581,24 +628,14 @@ def run_one(sid, args):
     res = process_tsv(tsv, args)
 
     os.makedirs(sample_dir, exist_ok=True)
-    name = os.path.basename(tsv)
-    absent = [c for c in CALLER_CODES.values() if c not in res["callers_seen"]]
-    note = f"  [no {'/'.join(absent)} calls in this file]" if absent else ""
-    labels = {
-        "unfiltered": ("unfiltered SNVs", f"{name}\nall SNVs in the TSV"),
-        "filtered": ("filtered SNVs", f"{name}\n{FILTER_RULE}{note}"),
-    }
-    colors = {"unfiltered": "#4C72B0", "filtered": "#2A7F62"}
+    labels, absent = set_labels(tsv, res)
     peaks = {}
     for k in SETS:
         title, subtitle = labels[k]
         plot_sbs96(sid, res["counts"][k], os.path.join(sample_dir, f"{sid}.sbs96_{k}"),
                    title, subtitle, args.dpi, args.exts)
-        miss = res["vaf_missing"][k]
-        caption = f"VAF: {args.vaf_column}" + (
-            f" ({miss:,} SNVs without a VAF left out)" if miss else "")
         peaks[k] = plot_vaf(sid, res["vafs"][k], os.path.join(sample_dir, f"{sid}.vaf_{k}"),
-                            title, subtitle, caption, args, colors[k])
+                            title, subtitle, vaf_caption(res, k, args), args, SET_COLORS[k])
     write_counts(os.path.join(sample_dir, f"{sid}.sbs96.tsv"), res["counts"])
 
     st = res["stats"]
@@ -654,7 +691,29 @@ def parse_args(argv=None):
                         "ANNOT_SNVS) per line; blank lines and '#' comments are ignored")
     p.add_argument("outdir",
                    help="output folder; created if missing, one sub-folder per id")
+    add_vaf_args(p)
+    add_lookup_args(p)
 
+    g = p.add_argument_group("run control")
+    g.add_argument("--overwrite", action="store_true",
+                   help="redo ids whose plots already exist in the chosen --format "
+                        "(by default they are SKIPPED)")
+    g.add_argument("--dry-run", action="store_true",
+                   help="only look up the analyses and TSVs; writes nothing except "
+                        "summary.tsv")
+
+    g = p.add_argument_group("output format")
+    g.add_argument("--format", default="png", choices=("png", "pdf", "both"),
+                   help="file type of the plots: png, pdf, or both")
+    g.add_argument("--dpi", type=int, default=200,
+                   help="resolution of the PNG files (PDFs are vector graphics)")
+    args = p.parse_args(argv)
+    args.exts = ("png", "pdf") if args.format == "both" else (args.format,)
+    return args
+
+
+def add_vaf_args(p):
+    """The VAF options, shared with isabl_tf_assessment.py."""
     g = p.add_argument_group("VAF")
     g.add_argument("--vaf-column", default="TARGET_VAF_MEAN",
                    help="TSV column with the tumour VAF, e.g. TARGET_VAF_MEAN (mean "
@@ -679,8 +738,12 @@ def parse_args(argv=None):
                         "(its prominence). Lower = more peaks labelled")
     g.add_argument("--no-peaks", action="store_true",
                    help="don't mark or label density peaks")
+    return g
 
-    g = p.add_argument_group("Isabl lookup (read-only)")
+
+def add_lookup_args(p, title="Isabl lookup (read-only)"):
+    """The ANNOT_SNVS lookup options, shared with isabl_tf_assessment.py."""
+    g = p.add_argument_group(title)
     g.add_argument("--app-name", default="ANNOT_SNVS",
                    help="Isabl application name to look for")
     g.add_argument("--app-version", default=None,
@@ -689,23 +752,6 @@ def parse_args(argv=None):
     g.add_argument("--pick-latest", action="store_true",
                    help="if several SUCCEEDED analyses match an id, use the one with "
                         "the highest pk instead of failing that id")
-
-    g = p.add_argument_group("run control")
-    g.add_argument("--overwrite", action="store_true",
-                   help="redo ids whose plots already exist in the chosen --format "
-                        "(by default they are SKIPPED)")
-    g.add_argument("--dry-run", action="store_true",
-                   help="only look up the analyses and TSVs; writes nothing except "
-                        "summary.tsv")
-
-    g = p.add_argument_group("output format")
-    g.add_argument("--format", default="png", choices=("png", "pdf", "both"),
-                   help="file type of the plots: png, pdf, or both")
-    g.add_argument("--dpi", type=int, default=200,
-                   help="resolution of the PNG files (PDFs are vector graphics)")
-    args = p.parse_args(argv)
-    args.exts = ("png", "pdf") if args.format == "both" else (args.format,)
-    return args
 
 
 def main(argv=None):

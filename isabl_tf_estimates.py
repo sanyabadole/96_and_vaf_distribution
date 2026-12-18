@@ -404,23 +404,32 @@ def comparison_png(results):
     return buf.getvalue()
 
 
-def write_html(path, sid, normal, results):
-    e = html.escape
-    out = [
+REPORT_CSS = (
+    f"{HTML_CSS}.na{{background:{COLORS[None]}}}"
+    "th{text-align:left;padding:4px 14px 4px 0;border-bottom:2px solid #d0d7de;"
+    "font-size:13px;color:#57606a}.warn{color:#cf222e;font-weight:600}"
+    ".num{font-variant-numeric:tabular-nums}"
+)
+STATUS_NOTE = ("Each tool is tagged by the status of its newest Isabl analysis: "
+               "<b>final</b> = finalised solution, <b>intermediate</b> = not "
+               "finalised yet.")
+
+
+def html_head(title):
+    return [
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
         "<meta name='viewport' content='width=device-width,initial-scale=1'>",
-        f"<title>{e(sid)}: tumour fraction estimates</title>",
-        f"<style>{HTML_CSS}.na{{background:{COLORS[None]}}}"
-        "th{text-align:left;padding:4px 14px 4px 0;border-bottom:2px solid #d0d7de;"
-        "font-size:13px;color:#57606a}.warn{color:#cf222e;font-weight:600}"
-        ".num{font-variant-numeric:tabular-nums}</style></head><body>",
-        f"<h1>{e(sid)}: tumour fraction estimates</h1>",
-        f"<p class='note'>Normal: {e(normal)}. Each tool is tagged by the status of its "
-        "newest Isabl analysis: <b>final</b> = finalised solution, "
-        "<b>intermediate</b> = not finalised yet.</p>",
-        "<h2>Estimates</h2><table><tr><th>Tool</th><th>Status</th><th>Purity</th>"
-        "<th>Ploidy</th><th>Purity range</th><th>Ploidy range</th><th>Notes</th></tr>",
+        f"<title>{html.escape(title)}</title>",
+        f"<style>{REPORT_CSS}</style></head><body>",
+        f"<h1>{html.escape(title)}</h1>",
     ]
+
+
+def html_estimates(results):
+    """The estimates table and the comparison strip."""
+    e = html.escape
+    out = ["<table><tr><th>Tool</th><th>Status</th><th>Purity</th>"
+           "<th>Ploidy</th><th>Purity range</th><th>Ploidy range</th><th>Notes</th></tr>"]
     for tool, status, stage, pur, plo, prng, plrng, notes, warn in table_rows(results):
         tag = stage or "na"
         out.append(
@@ -432,124 +441,174 @@ def write_html(path, sid, normal, results):
             f"<span class='note'>{e(notes)}</span></td></tr>")
     out.append("</table>")
     out.append(_img_tag(comparison_png(results), "comparison"))
+    return out
 
-    out.append("<h2>Plots</h2>")
+
+def html_tool_plots(results):
+    """Every tool's plots, one <h3> each."""
+    out = []
     for title, src in _plots(results):
-        out.append(f"<h3>{e(title)}</h3>")
+        out.append(f"<h3>{html.escape(title)}</h3>")
         out.append(_img_tag(src, title) if src else "<div class='missing'>not found</div>")
+    return out
 
-    out.append("<h2>Analyses</h2><table>")
-    for r in results:
-        a = r["analysis"]
-        out.append(f"<tr><td>{e(r['tool'])}</td><td class='path'>"
-                   f"{e(describe(a)) if a else '-'}<br>{e(r['dir'] or '')}</td></tr>")
-    out.append(f"</table><p class='note'>Generated "
-               f"{datetime.datetime.now():%Y-%m-%d %H:%M}.</p></body></html>\n")
 
+def html_analysis_rows(results):
+    """<tr> rows: tool, analysis, folder."""
+    e = html.escape
+    return [f"<tr><td>{e(r['tool'])}</td><td class='path'>"
+            f"{e(describe(r['analysis'])) if r['analysis'] else '-'}<br>"
+            f"{e(r['dir'] or '')}</td></tr>" for r in results]
+
+
+def html_footer():
+    return (f"<p class='note'>Generated {datetime.datetime.now():%Y-%m-%d %H:%M}."
+            "</p></body></html>\n")
+
+
+def write_text(path, lines):
     def write(tmp):
         with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(out))
+            fh.write("\n".join(lines))
     _atomic_write(path, write)
+
+
+def write_html(path, sid, normal, results):
+    out = html_head(f"{sid}: tumour fraction estimates")
+    out.append(f"<p class='note'>Normal: {html.escape(normal)}. {STATUS_NOTE}</p>")
+    out.append("<h2>Estimates</h2>")
+    out += html_estimates(results)
+    out.append("<h2>Plots</h2>")
+    out += html_tool_plots(results)
+    out.append("<h2>Analyses</h2><table>")
+    out += html_analysis_rows(results)
+    out.append("</table>")
+    out.append(html_footer())
+    write_text(path, out)
+
+
+# PDF building blocks (also used by isabl_tf_assessment.py)
+
+A4 = (11.69, 8.27)       # landscape, inches
+
+
+def pdf_show(ax, title, src):
+    """A PNG (path or bytes) in `ax`, anchored top-left under its title."""
+    import io
+
+    import matplotlib.pyplot as plt
+
+    ax.axis("off")
+    ax.set_anchor("NW")         # image top-left, so its title sits right above it
+    ax.set_title(title, fontsize=9, loc="left")
+    if src:
+        ax.imshow(plt.imread(io.BytesIO(_png_bytes(src)), format="png"))
+    else:
+        ax.text(0.5, 0.5, "not found", ha="center", va="center",
+                color="#cf222e", transform=ax.transAxes)
+
+
+def pdf_header(fig, title, normal):
+    fig.text(0.04, 0.955, title, fontsize=15, weight="bold")
+    fig.text(0.04, 0.927, f"Normal: {normal}   |   generated "
+             f"{datetime.datetime.now():%Y-%m-%d %H:%M}", fontsize=8,
+             color="#57606a")
+
+
+def tool_plots(results, tool, sep="   "):
+    """(title with the estimate, source) of one tool's plots; [] if unavailable."""
+    r = next(r for r in results if r["tool"] == tool)
+    return [(_titled(r, t, sep), src) for t, src in r["plots"]] if r["stage"] else []
+
+
+def pdf_estimates(fig, results, top=0.885):
+    """Draw the estimates table and the comparison strip from `top` down;
+    return the y of the bottom of the strip."""
+    import textwrap
+
+    import matplotlib.pyplot as plt
+
+    cols = (0.04, 0.135, 0.245, 0.305, 0.365, 0.46, 0.555)
+    heads = ("Tool", "Status", "Purity", "Ploidy", "Purity range",
+             "Ploidy range", "Notes")
+    y = top
+    for x, h in zip(cols, heads):
+        fig.text(x, y, h, fontsize=8.5, color="#57606a", weight="bold")
+    fig.add_artist(plt.Line2D([0.04, 0.96], [y - 0.008] * 2, color="#d0d7de",
+                              linewidth=1.2))
+    for tool, status, stage, pur, plo, prng, plrng, notes, warn in table_rows(results):
+        y -= 0.036
+        fig.text(cols[0], y, tool, fontsize=10, weight="bold", va="top")
+        fig.text(cols[1], y, status, fontsize=10, va="top", weight="bold",
+                 color=COLORS[stage])
+        for x, v in zip(cols[2:6], (pur, plo, prng, plrng)):
+            fig.text(x, y, v, fontsize=10, va="top")
+        lines = ([warn] if warn else []) + textwrap.wrap(notes, 75)[:2]
+        for i, line in enumerate(lines):
+            fig.text(cols[6], y - 0.017 * i, line, va="top",
+                     fontsize=8 if i or not warn else 8.5,
+                     color="#cf222e" if warn and i == 0 else "#1f2328",
+                     weight="bold" if warn and i == 0 else "normal")
+        y -= 0.017 * max(len(lines) - 1, 0)
+    fig.add_artist(plt.Line2D([0.04, 0.96], [y - 0.022] * 2, color="#eaeef2",
+                              linewidth=1))
+
+    # comparison strip under the table
+    strip_top = y - 0.05
+    h = 0.15
+    draw_comparison(fig.add_axes((0.11, strip_top - h, 0.36, h)),
+                    fig.add_axes((0.56, strip_top - h, 0.36, h)), results)
+    return strip_top - h
+
+
+def pdf_cn_page(pdf, header, results):
+    """The PURPLE output circos large on the left at full height; the
+    Battenberg distance and PURPLE range plots stacked on the right. Without
+    a circos, the others sit side by side. No page if there are no plots."""
+    import matplotlib.pyplot as plt
+
+    purple_plots = tool_plots(results, "PURPLE", "\n")      # [circos, range]
+    big = purple_plots[0] if purple_plots else None
+    small = tool_plots(results, "Battenberg", "\n") + purple_plots[1:]
+    if not (big or small):
+        return
+    fig = plt.figure(figsize=A4)
+    header(fig)
+    if big:
+        pdf_show(fig.add_axes((0.04, 0.03, 0.56, 0.83)), *big)
+        boxes = [(0.63, 0.47, 0.34, 0.39), (0.63, 0.03, 0.34, 0.39)]
+    else:
+        boxes = [(0.04, 0.03, 0.45, 0.83), (0.51, 0.03, 0.45, 0.83)]
+    for box, (title, src) in zip(boxes, small):
+        pdf_show(fig.add_axes(box), title, src)
+    pdf.savefig(fig)
+    plt.close(fig)
 
 
 def write_pdf(path, sid, normal, results):
     """A4 landscape, 2 pages.
     Page 1: estimates table, comparison strip, ACE best fits (full width).
     Page 2: Battenberg distance, PURPLE circos, PURPLE purity/ploidy range."""
-    import io
-    import textwrap
-
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
-    a4 = (11.69, 8.27)
-    by_tool = {r["tool"]: r for r in results}
-
-    def show(ax, title, src):
-        ax.axis("off")
-        ax.set_anchor("NW")         # image top-left, so its title sits right above it
-        ax.set_title(title, fontsize=9, loc="left")
-        if src:
-            ax.imshow(plt.imread(io.BytesIO(_png_bytes(src)), format="png"))
-        else:
-            ax.text(0.5, 0.5, "not found", ha="center", va="center",
-                    color="#cf222e", transform=ax.transAxes)
-
     def header(fig):
-        fig.text(0.04, 0.955, f"{sid}: tumour fraction estimates", fontsize=15,
-                 weight="bold")
-        fig.text(0.04, 0.927, f"Normal: {normal}   |   generated "
-                 f"{datetime.datetime.now():%Y-%m-%d %H:%M}", fontsize=8,
-                 color="#57606a")
-
-    def tool_plots(tool, sep="   "):
-        r = by_tool[tool]
-        return [(_titled(r, t, sep), src) for t, src in r["plots"]] if r["stage"] else []
+        pdf_header(fig, f"{sid}: tumour fraction estimates", normal)
 
     def page1(pdf):
-        fig = plt.figure(figsize=a4)
+        fig = plt.figure(figsize=A4)
         header(fig)
-        cols = (0.04, 0.135, 0.245, 0.305, 0.365, 0.46, 0.555)
-        heads = ("Tool", "Status", "Purity", "Ploidy", "Purity range",
-                 "Ploidy range", "Notes")
-        y = 0.885
-        for x, h in zip(cols, heads):
-            fig.text(x, y, h, fontsize=8.5, color="#57606a", weight="bold")
-        fig.add_artist(plt.Line2D([0.04, 0.96], [y - 0.008] * 2, color="#d0d7de",
-                                  linewidth=1.2))
-        for tool, status, stage, pur, plo, prng, plrng, notes, warn in table_rows(results):
-            y -= 0.036
-            fig.text(cols[0], y, tool, fontsize=10, weight="bold", va="top")
-            fig.text(cols[1], y, status, fontsize=10, va="top", weight="bold",
-                     color=COLORS[stage])
-            for x, v in zip(cols[2:6], (pur, plo, prng, plrng)):
-                fig.text(x, y, v, fontsize=10, va="top")
-            lines = ([warn] if warn else []) + textwrap.wrap(notes, 75)[:2]
-            for i, line in enumerate(lines):
-                fig.text(cols[6], y - 0.017 * i, line, va="top",
-                         fontsize=8 if i or not warn else 8.5,
-                         color="#cf222e" if warn and i == 0 else "#1f2328",
-                         weight="bold" if warn and i == 0 else "normal")
-            y -= 0.017 * max(len(lines) - 1, 0)
-        fig.add_artist(plt.Line2D([0.04, 0.96], [y - 0.022] * 2, color="#eaeef2",
-                                  linewidth=1))
-
-        # comparison strip under the table
-        strip_top = y - 0.05
-        h = 0.15
-        draw_comparison(fig.add_axes((0.11, strip_top - h, 0.36, h)),
-                        fig.add_axes((0.56, strip_top - h, 0.36, h)), results)
-
-        ace = tool_plots("ACE")
+        bottom = pdf_estimates(fig, results)
+        ace = tool_plots(results, "ACE")
         if ace:
-            show(fig.add_axes((0.04, 0.03, 0.92, strip_top - h - 0.12)), *ace[0])
-        pdf.savefig(fig)
-        plt.close(fig)
-
-    def page2(pdf, big, small):
-        """`big` (the PURPLE circos) large on the left at full height; the
-        `small` plots (Battenberg distance, PURPLE range) stacked on the right.
-        Without a big plot, the small ones sit side by side."""
-        fig = plt.figure(figsize=a4)
-        header(fig)
-        if big:
-            show(fig.add_axes((0.04, 0.03, 0.56, 0.83)), *big)
-            boxes = [(0.63, 0.47, 0.34, 0.39), (0.63, 0.03, 0.34, 0.39)]
-        else:
-            boxes = [(0.04, 0.03, 0.45, 0.83), (0.51, 0.03, 0.45, 0.83)]
-        for box, (title, src) in zip(boxes, small):
-            show(fig.add_axes(box), title, src)
+            pdf_show(fig.add_axes((0.04, 0.03, 0.92, bottom - 0.12)), *ace[0])
         pdf.savefig(fig)
         plt.close(fig)
 
     def write(tmp):
         with PdfPages(tmp) as pdf:
             page1(pdf)
-            purple_plots = tool_plots("PURPLE", "\n")      # [circos, range]
-            big = purple_plots[0] if purple_plots else None
-            small = tool_plots("Battenberg", "\n") + purple_plots[1:]
-            if big or small:
-                page2(pdf, big, small)
+            pdf_cn_page(pdf, header, results)
     _atomic_write(path, write)
 
 
@@ -574,17 +633,32 @@ def tsv_row(sid, results):
     ]
 
 
-def run_one(sid, args):
-    sample_dir = os.path.join(args.outdir, sid)
-    if os.path.dirname(os.path.realpath(sample_dir)) != os.path.realpath(args.outdir):
-        raise SampleError(f"refusing to write outside {args.outdir}")
-
+def collect(sid):
+    """Battenberg, ACE and PURPLE results for one id, in that order."""
     results = [run_tool(battenberg, "Battenberg", sid),
                run_tool(ace, "ACE", sid),
                run_tool(purple, "PURPLE", sid)]
     for r in results:
         log(f"  {sid}: {r['tool']}: {_status_text(r)} purity={_fmt(r['purity'])} "
             f"ploidy={_fmt(r['ploidy'])} {r['note']}")
+    return results
+
+
+def normal_of(results):
+    """The normal(s) of the first tool whose analysis has references, else '-'."""
+    for r in results:
+        refs = (r["analysis"] or {}).get("references") or []
+        if refs:
+            return ",".join(x["system_id"] for x in refs)
+    return "-"
+
+
+def run_one(sid, args):
+    sample_dir = os.path.join(args.outdir, sid)
+    if os.path.dirname(os.path.realpath(sample_dir)) != os.path.realpath(args.outdir):
+        raise SampleError(f"refusing to write outside {args.outdir}")
+
+    results = collect(sid)
 
     status = "OK"
     if not any(r["stage"] for r in results):
@@ -598,12 +672,7 @@ def run_one(sid, args):
             status = "SKIPPED"
         else:
             os.makedirs(sample_dir, exist_ok=True)
-            normal = "-"
-            for r in results:
-                refs = (r["analysis"] or {}).get("references") or []
-                if refs:
-                    normal = ",".join(x["system_id"] for x in refs)
-                    break
+            normal = normal_of(results)
             if "html" in args.exts:
                 write_html(f"{base}.html", sid, normal, results)
             if "pdf" in args.exts:
