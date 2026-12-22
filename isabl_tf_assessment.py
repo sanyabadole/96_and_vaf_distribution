@@ -14,7 +14,7 @@ For each system id in the input file (read-only GET requests):
   SNVs             the SUCCEEDED ANNOT_SNVS analysis, read exactly as in
                    isabl_snv_plots.py, split into
                      unfiltered  every SNV in the annotated TSV
-                     filtered    called by 3 callers, or by 2 with
+                     filtered    NUMBER_OF_CALLERS = 3, or = 2 with
                                  FLAGS_ALL = PASS
                    and drawn as
                      VAF distribution (unfiltered and filtered)
