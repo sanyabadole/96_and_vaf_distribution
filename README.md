@@ -35,13 +35,16 @@ No reference FASTA is needed. The trinucleotide context comes from the TSV's `CO
 | set | definition | plots |
 | --- | --- | --- |
 | unfiltered | every SNV in the TSV | `sbs96_unfiltered`, `vaf_unfiltered` |
-| filtered | called by all 3 callers (`CALLED_BY` = CaVEMan, Mutect and Strelka), **or** called by exactly 2 callers **and** `FLAGS_ALL` is `PASS` | `sbs96_filtered`, `vaf_filtered` |
+| filtered | `NUMBER_OF_CALLERS` is 3, **or** `NUMBER_OF_CALLERS` is 2 **and** `FLAGS_ALL` is `PASS` | `sbs96_filtered`, `vaf_filtered` |
 
-Variants called by all 3 callers are kept whatever their flags. Variants called by only 1
-caller are never in the filtered set.
+This is the same rule as the R snippet
+`rbind(x[x$NUMBER_OF_CALLERS == 3, ], x[x$NUMBER_OF_CALLERS == 2 & x$FLAGS_ALL == "PASS", ])`.
+`NUMBER_OF_CALLERS` counts the callers that **passed** the variant (`PASSED_BY`), not the
+callers that called it (`CALLED_BY`). Variants passed by all 3 callers are kept whatever
+`FLAGS_ALL` says. Variants passed by only 1 caller are never in the filtered set.
 
 **If a caller is missing:** if a TSV has no calls at all from one caller (`CALLED_BY` never
-contains it), no variant can be called by 3 callers. The filtered set is then just "2 callers
+contains it), no variant can be passed by 3 callers. The filtered set is then just "2 callers
 and PASS". The plots say so (`[no caveman calls in this file]`) and `summary.tsv` adds a
 `WARNING=no_caveman_calls` note. It usually means that caller didn't run for the sample.
 

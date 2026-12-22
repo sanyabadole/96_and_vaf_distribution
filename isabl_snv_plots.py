@@ -10,8 +10,9 @@ For each system id in the input file:
      (the annotated SNVs, after CaVEMan flagging; one row per variant).
   3. Split the SNVs into two sets:
        unfiltered  every SNV in the TSV
-       filtered    called by all 3 callers (CALLED_BY), or by exactly 2
-                   callers and FLAGS_ALL is PASS
+       filtered    NUMBER_OF_CALLERS == 3, or NUMBER_OF_CALLERS == 2 and
+                   FLAGS_ALL is PASS (NUMBER_OF_CALLERS counts the callers
+                   that PASSED the variant, i.e. PASSED_BY, not CALLED_BY)
   4. Write into <outdir>/<id>/:
        <id>.sbs96_unfiltered.png    SBS96 spectrum, unfiltered SNVs
        <id>.sbs96_filtered.png      SBS96 spectrum, filtered SNVs
@@ -67,10 +68,10 @@ ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
 CALLER_CODES = {"C": "caveman", "M": "mutect", "S": "strelka"}
 TSV_SUFFIX = ".snvs.output.annot.tsv.gz"
 REQUIRED_COLUMNS = ("CHR", "START", "REF", "ALT", "CONTEXT_5", "CONTEXT_3",
-                    "CALLED_BY", "FLAGS_ALL")
+                    "CALLED_BY", "NUMBER_OF_CALLERS", "FLAGS_ALL")
 MISSING = ("", "NA", ".", "nan", "NaN", "None")
 MAX_NO_CONTEXT = 0.01     # fail an id if more SNVs than this have no context
-FILTER_RULE = "called by 3 callers, or by 2 with FLAGS_ALL = PASS"
+FILTER_RULE = "NUMBER_OF_CALLERS = 3, or 2 with FLAGS_ALL = PASS"
 SETS = ("unfiltered", "filtered")
 
 COMP = str.maketrans("ACGTN", "TGCAN")
@@ -210,9 +211,22 @@ def parse_callers(called_by, lineno):
     return callers
 
 
+def parse_n_callers(value, lineno):
+    """NUMBER_OF_CALLERS as an int (callers that passed the variant)."""
+    try:
+        n = int(float(value))
+    except ValueError:
+        raise SampleError(
+            f"line {lineno}: NUMBER_OF_CALLERS is {value!r}, expected 0-3"
+        ) from None
+    if not 0 <= n <= len(CALLER_CODES):
+        raise SampleError(f"line {lineno}: NUMBER_OF_CALLERS is {n}, expected 0-3")
+    return n
+
+
 def is_filtered(n_callers, flags_all):
-    """3 callers, or exactly 2 callers with FLAGS_ALL = PASS."""
-    return n_callers >= 3 or (n_callers == 2 and flags_all == "PASS")
+    """Same as the R rule: NUMBER_OF_CALLERS == 3, or == 2 with FLAGS_ALL = PASS."""
+    return n_callers == 3 or (n_callers == 2 and flags_all == "PASS")
 
 
 def channel(context, ref, alt):
@@ -270,8 +284,9 @@ def process_tsv(path, args):
 
             callers = parse_callers(fields[col["CALLED_BY"]], lineno)
             callers_seen |= callers
+            n_callers = parse_n_callers(fields[col["NUMBER_OF_CALLERS"]], lineno)
             in_set = {"unfiltered": True,
-                      "filtered": is_filtered(len(callers), fields[col["FLAGS_ALL"]])}
+                      "filtered": is_filtered(n_callers, fields[col["FLAGS_ALL"]])}
 
             c5 = fields[col["CONTEXT_5"]].upper()
             c3 = fields[col["CONTEXT_3"]].upper()
